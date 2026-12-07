@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ -x "$ROOT/.venv/Scripts/python.exe" ]]; then
+    PY="$ROOT/.venv/Scripts/python.exe"
+elif [[ -x "$ROOT/.venv/bin/python" ]]; then
+    PY="$ROOT/.venv/bin/python"
+else
+    PY="python"
+fi
+
+if [[ "${1:-}" == "--cli" || "${1:-}" == "cli" ]]; then
+    shift
+    exec "$PY" "$ROOT/track_drone.py" "$@"
+fi
+
+exec "$PY" "$ROOT/launch_dashboard.py" "$@"

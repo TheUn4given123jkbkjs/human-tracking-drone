@@ -63,6 +63,98 @@ class TrackingVisualizer:
 
         return frame
 
+    def draw_stabilized_tracks(
+        self,
+        frame: np.ndarray,
+        detections: List[Dict[str, Any]],
+        reacquired_ids: Optional[List[int]] = None,
+        locked_id: Optional[int] = None,
+    ) -> Tuple[np.ndarray, List[int]]:
+        """Vẽ danh sách BBox đã qua bộ ổn định 1€ Filter + Forward-Fill (giữ đúng bảng màu ngữ nghĩa)."""
+        active_ids: List[int] = []
+        reacquired_set = set(reacquired_ids or [])
+
+        for det in detections:
+            track_id = int(det["track_id"])
+            active_ids.append(track_id)
+            x1, y1, x2, y2 = map(int, det["bbox"])
+            conf = float(det.get("conf", 0.0))
+            is_ff = bool(det.get("is_forward_fill", False))
+            hold_ratio = max(0.0, min(1.0, float(det.get("hold_ratio", 0.0))))
+            cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
+
+            self.track_history.setdefault(track_id, []).append((cx, cy))
+            if len(self.track_history[track_id]) > self.max_trail_len:
+                self.track_history[track_id].pop(0)
+
+            is_locked = (locked_id is not None and track_id == locked_id)
+            is_reid = (track_id in reacquired_set)
+
+            if is_locked:
+                color = (0, 0, 255)
+                thickness = 2
+                text_color = (255, 255, 255)
+            elif is_reid:
+                color = (255, 140, 0)
+                thickness = 1
+                text_color = (255, 255, 255)
+            elif is_ff:
+                color = (0, 195, 220)
+                thickness = 1
+                text_color = (0, 0, 0)
+            else:
+                color = (0, 230, 255)
+                thickness = 1
+                text_color = (0, 0, 0)
+
+            label = f"#{track_id} ({conf:.2f})"
+            if is_locked:
+                label = f"LOCK #{track_id}" + (" [HOLD]" if is_ff else "")
+            elif is_reid:
+                label = f"#{track_id} [RE-ID]"
+            elif is_ff:
+                label = f"#{track_id} [HOLD]"
+
+            font_scale = 0.36
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
+
+            # Nếu đang giữ khung [HOLD], làm mờ dần hộp & nhãn theo hold_ratio (pha trộn riêng ROI, ~0ms)
+            fh, fw = frame.shape[:2]
+            if is_ff and hold_ratio > 0.05 and not is_locked:
+                alpha = max(0.32, 1.0 - 0.65 * hold_ratio)
+                rx1 = max(0, x1 - 2)
+                ry1 = max(0, y1 - th - 5)
+                rx2 = min(fw, max(x2 + 2, x1 + tw + 5))
+                ry2 = min(fh, y2 + 2)
+                if rx2 > rx1 and ry2 > ry1:
+                    roi = frame[ry1:ry2, rx1:rx2]
+                    over = roi.copy()
+                    cv2.rectangle(over, (x1 - rx1, y1 - ry1), (x2 - rx1, y2 - ry1), color, thickness)
+                    cv2.rectangle(over, (x1 - rx1, max(0, y1 - th - 3 - ry1)), (x1 + tw + 3 - rx1, y1 - ry1), color, -1)
+                    cv2.putText(over, label, (x1 + 2 - rx1, max(th, y1 - 2 - ry1)), cv2.FONT_HERSHEY_SIMPLEX, font_scale, text_color, 1)
+                    cv2.addWeighted(over, alpha, roi, 1.0 - alpha, 0, roi)
+            else:
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
+                if is_locked:
+                    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+                    r = max(8, min(26, int(min(bw, bh) * 0.35)))
+                    cv2.circle(frame, (cx, cy), r, color, 1, cv2.LINE_AA)
+                    cv2.line(frame, (cx - r - 6, cy), (cx - r + 4, cy), color, 1, cv2.LINE_AA)
+                    cv2.line(frame, (cx + r - 4, cy), (cx + r + 6, cy), color, 1, cv2.LINE_AA)
+                    cv2.line(frame, (cx, cy - r - 6), (cx, cy - r + 4), color, 1, cv2.LINE_AA)
+                    cv2.line(frame, (cx, cy + r - 4), (cx, cy + r + 6), color, 1, cv2.LINE_AA)
+                    cv2.line(frame, (fw // 2, fh // 2), (cx, cy), (0, 140, 255), 1, cv2.LINE_AA)
+                    cv2.circle(frame, (fw // 2, fh // 2), 4, (0, 215, 255), 1, cv2.LINE_AA)
+
+                cv2.rectangle(frame, (x1, y1 - th - 3), (x1 + tw + 3, y1), color, -1)
+                cv2.putText(frame, label, (x1 + 2, y1 - 2), cv2.FONT_HERSHEY_SIMPLEX, font_scale, text_color, 1)
+
+            if self.show_trail:
+                pts = np.array(self.track_history[track_id], dtype=np.int32).reshape((-1, 1, 2))
+                cv2.polylines(frame, [pts], isClosed=False, color=color, thickness=2)
+
+        return frame, active_ids
+
     def draw_tracks(
         self,
         frame: np.ndarray,
@@ -76,64 +168,14 @@ class TrackingVisualizer:
         Returns:
             Tuple gồm khung hình đã vẽ và danh sách ID đang kích hoạt (active_ids).
         """
-        active_ids: List[int] = []
         if boxes_result is None or boxes_result.id is None:
-            return frame, active_ids
+            return frame, []
 
-        reacquired_set = set(reacquired_ids or [])
         track_ids = boxes_result.id.int().cpu().tolist()
         xyxys = boxes_result.xyxy.cpu().numpy()
-        confs = boxes_result.conf.cpu().numpy() if boxes_result.conf is not None else [0.0]*len(track_ids)
-
-        for xyxy, track_id, conf in zip(xyxys, track_ids, confs):
-            active_ids.append(track_id)
-            x1, y1, x2, y2 = map(int, xyxy)
-            cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
-
-            # Cập nhật vệt quỹ đạo
-            self.track_history.setdefault(track_id, []).append((cx, cy))
-            if len(self.track_history[track_id]) > self.max_trail_len:
-                self.track_history[track_id].pop(0)
-
-            # Phân định trạng thái bám vết
-            is_locked = (locked_id is not None and track_id == locked_id)
-            is_reid = (track_id in reacquired_set)
-
-            # Phân định màu sắc ngữ nghĩa và độ dày viền:
-            # 1. Khóa mục tiêu (Target Lock): Đỏ rực
-            # 2. Tái nhận diện khôi phục vết (Re-ID): Xanh biển (Ocean Blue)
-            # 3. Lần đầu nhận diện / bám vết thông thường: Vàng tươi
-            if is_locked:
-                color = (0, 0, 255)  # Đỏ rực cho Locked Target
-                thickness = 2
-                text_color = (255, 255, 255)
-            elif is_reid:
-                color = (255, 140, 0)  # Xanh biển cho Re-ID Target
-                thickness = 1
-                text_color = (255, 255, 255)
-            else:
-                color = (0, 230, 255)  # Vàng cho ID lần đầu nhận diện / thông thường
-                thickness = 1
-                text_color = (0, 0, 0)  # Chữ đen trên nền vàng tương phản cao
-
-            # Vẽ bounding box viền siêu mảnh 1px (giảm phân nửa, không lấn át chi tiết người)
-            cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
-
-            # Vẽ nhãn ID & Conf nhỏ gọn vừa vặn
-            label = f"#{track_id} ({conf:.2f})"
-            if is_locked:
-                label = f"LOCK #{track_id}"
-            elif is_reid:
-                label = f"#{track_id} [RE-ID]"
-
-            font_scale = 0.36
-            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
-            cv2.rectangle(frame, (x1, y1 - th - 3), (x1 + tw + 3, y1), color, -1)
-            cv2.putText(frame, label, (x1 + 2, y1 - 2), cv2.FONT_HERSHEY_SIMPLEX, font_scale, text_color, 1)
-
-            # Vẽ vệt quỹ đạo (Trajectory Line) nếu show_trail được bật
-            if self.show_trail:
-                pts = np.array(self.track_history[track_id], dtype=np.int32).reshape((-1, 1, 2))
-                cv2.polylines(frame, [pts], isClosed=False, color=color, thickness=2)
-
-        return frame, active_ids
+        confs = boxes_result.conf.cpu().numpy() if boxes_result.conf is not None else [0.0] * len(track_ids)
+        dets = [
+            {"track_id": int(tid), "bbox": tuple(float(v) for v in xyxy), "conf": float(cf)}
+            for xyxy, tid, cf in zip(xyxys, track_ids, confs)
+        ]
+        return self.draw_stabilized_tracks(frame, dets, reacquired_ids=reacquired_ids, locked_id=locked_id)

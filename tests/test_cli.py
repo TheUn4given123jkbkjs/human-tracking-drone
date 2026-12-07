@@ -11,15 +11,22 @@ ROOT = Path(__file__).resolve().parent.parent
 os.chdir(ROOT)
 
 def test_custom_receiver_loading():
+    out_test = ROOT / "runs/test_custom_rx_out.mp4"
+    if out_test.exists():
+        out_test.unlink()
+
     cmd = [
         sys.executable,
         "track_drone.py",
         "--model", "yolo26n_merged",
         "--receiver-module", "examples/custom_drone_receiver.py",
         "--stream-type", "my_drone",
+        "--out", str(out_test),
         "--max-frames", "10"
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
+    if out_test.exists():
+        out_test.unlink()
     assert res.returncode == 0, f"Lỗi thực thi CLI: {res.stderr}"
     assert "Đã nạp thành công module receiver" in res.stdout, "Không tìm thấy log nạp module"
     print("  --> PASS: test_custom_receiver_loading thành công.")

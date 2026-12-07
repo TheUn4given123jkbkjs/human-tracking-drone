@@ -4,6 +4,7 @@ Hỗ trợ đo lường và hiển thị hiệu năng Appearance Memory Bank.
 """
 
 import time
+from fractions import Fraction
 from pathlib import Path
 from typing import Optional, Union
 import numpy as np
@@ -24,11 +25,22 @@ class H264VideoWriter:
     Giữ nguyên 100% độ phân giải gốc và độ chi tiết ở mức Visual Lossless (CRF 18).
     """
 
-    def __init__(self, output_path: str, fps: float, width: int, height: int, crf: int = 18):
+    def __init__(
+        self,
+        output_path: str,
+        fps: float,
+        width: int,
+        height: int,
+        crf: int = 18,
+        use_wall_clock: bool = False,
+    ):
         self.output_path = output_path
         self.fps = fps
         self.width = (int(width) // 2) * 2
         self.height = (int(height) // 2) * 2
+        self.use_wall_clock = bool(use_wall_clock)
+        self._t0: Optional[float] = None
+        self._last_pts: int = -1
         self.container = None
         self.stream = None
         self._fallback_cv = None
@@ -42,6 +54,11 @@ class H264VideoWriter:
             self.stream.width = self.width
             self.stream.height = self.height
             self.stream.pix_fmt = "yuv420p"
+            if self.use_wall_clock:
+                # Ghi mốc thời gian PTS chuẩn 1 ms theo đồng hồ thực (VFR chuẩn MP4),
+                # đảm bảo video live luôn phát đúng tốc độ 1.00x bất kể FPS biến thiên.
+                self.stream.time_base = Fraction(1, 1000)
+                self.stream.codec_context.time_base = Fraction(1, 1000)
             self.stream.options = {
                 "preset": "fast",
                 "tune": "zerolatency",
@@ -53,7 +70,7 @@ class H264VideoWriter:
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
             self._fallback_cv = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
 
-    def write(self, frame: np.ndarray):
+    def write(self, frame: np.ndarray, timestamp_sec: Optional[float] = None):
         if self._fallback_cv is not None:
             self._fallback_cv.write(frame)
             return
@@ -63,6 +80,16 @@ class H264VideoWriter:
             frame = cv2.resize(frame, (self.width, self.height))
 
         video_frame = av.VideoFrame.from_ndarray(frame, format="bgr24")
+        if self.use_wall_clock:
+            ts = time.perf_counter() if timestamp_sec is None else float(timestamp_sec)
+            if self._t0 is None:
+                self._t0 = ts
+                pts = 0
+            else:
+                pts = max(self._last_pts + 1, int(round((ts - self._t0) * 1000.0)))
+            self._last_pts = pts
+            video_frame.pts = pts
+            video_frame.time_base = Fraction(1, 1000)
         for packet in self.stream.encode(video_frame):
             self.container.mux(packet)
 

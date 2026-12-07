@@ -58,11 +58,17 @@ class StreamReceiverFactory:
         return decorator
 
     @classmethod
+    def list_registered(cls) -> list:
+        return sorted(cls._REGISTRY.keys())
+
+    @classmethod
     def create(cls, source: Any, stream_type: Optional[str] = None, **kwargs) -> BaseStreamReceiver:
         st = (stream_type or "auto").lower()
         if st == "auto":
             src = str(source).strip().lower()
-            if src.startswith(("rtsp://", "rtsps://", "udp://", "http://", "https://")):
+            if src in ("g3", "goggles3", "goggle3", "goggles_3"):
+                st = "g3"
+            elif src.startswith(("rtsp://", "rtsps://", "udp://", "http://", "https://")):
                 st = "rtsp"
             elif src.isdigit():
                 st = "camera"
@@ -111,6 +117,7 @@ class CameraStreamReceiver(BaseStreamReceiver):
             self.cap = None
 
 
+
 @StreamReceiverFactory.register("rtsp")
 class RTSPStreamReceiver(BaseStreamReceiver):
     """
@@ -120,7 +127,7 @@ class RTSPStreamReceiver(BaseStreamReceiver):
     không ngắt luồng nhận diện của trạm mặt đất GCS.
     """
 
-    def __init__(self, source: str, transport: str = "udp", timeout_sec: float = 0.1, **kwargs):
+    def __init__(self, source: str, transport: str = "tcp", timeout_sec: float = 0.4, **kwargs):
         super().__init__(source)
         self.url = str(source)
         self.name = "live_" + re.sub(r"[^A-Za-z0-9]+", "_", self.url).strip("_")
@@ -136,12 +143,13 @@ class RTSPStreamReceiver(BaseStreamReceiver):
         self._read_seq = 0     # Số thứ tự frame đã trả cho pipeline
         self.is_connected = False
 
-    def _open_capture(self) -> Optional[cv2.VideoCapture]:
-        """Tạo đối tượng VideoCapture tối ưu độ trễ thấp FFMPEG."""
+    def _open_capture(self, transport_override: Optional[str] = None) -> Optional[cv2.VideoCapture]:
+        """Tạo đối tượng VideoCapture tối ưu độ trễ thấp FFMPEG (ưu tiên TCP chống vỡ hình UDP)."""
+        proto = (transport_override or self.transport).lower()
         old_opts = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
         try:
             os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
-                f"rtsp_transport;{self.transport}|fflags;nobuffer|flags;low_delay|max_delay;500000"
+                f"rtsp_transport;{proto}|fflags;nobuffer|flags;low_delay|max_delay;500000|stimeout;3000000"
             )
             cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
         finally:
@@ -152,8 +160,16 @@ class RTSPStreamReceiver(BaseStreamReceiver):
         return cap if (cap is not None and cap.isOpened()) else None
 
     def open(self) -> bool:
-        self.cap = self._open_capture()
+        self.cap = self._open_capture(self.transport)
         ok, frame = self.cap.read() if self.cap is not None else (False, None)
+        if not ok and self.url.lower().startswith("rtsp") and self.transport == "tcp":
+            # Tự động fallback sang UDP nếu server RTSP chỉ hỗ trợ UDP
+            if self.cap is not None:
+                self.cap.release()
+                self.cap = None
+            self.transport = "udp"
+            self.cap = self._open_capture("udp")
+            ok, frame = self.cap.read() if self.cap is not None else (False, None)
         if not ok:
             print(f"[!] [RTSPReceiver] Không nhận được frame khởi tạo từ: {self.url}")
             if self.cap is not None:
@@ -288,3 +304,276 @@ class FileStreamReceiver(BaseStreamReceiver):
         if self.cap is not None:
             self.cap.release()
             self.cap = None
+
+
+# =============================================================================
+# DJI GOGGLES 3 LIVEVIEW WINDOW CAPTURE RECEIVER (WINDOWS)
+# =============================================================================
+
+_G3_TITLES = ("goggle 3 liveview", "goggles 3 liveview")
+
+
+def _get_win32_user32():
+    """Tải hàm Win32 user32 an toàn trên Windows (trả về None trên OS khác)."""
+    if os.name != "nt":
+        return None
+    import ctypes as ct
+    from ctypes import wintypes
+
+    user32 = ct.WinDLL("user32", use_last_error=True)
+    enum_proc = ct.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ct.c_int]
+    user32.GetWindowTextW.restype = ct.c_int
+    for fn in (user32.IsWindowVisible, user32.IsWindow, user32.IsIconic):
+        fn.argtypes = [wintypes.HWND]
+        fn.restype = wintypes.BOOL
+    return user32, enum_proc, ct
+
+
+def is_window_minimized(hwnd: int) -> bool:
+    win = _get_win32_user32()
+    if win is None or not hwnd:
+        return False
+    user32, _, _ = win
+    return bool(user32.IsIconic(hwnd))
+
+
+def is_window_open(hwnd: int) -> bool:
+    win = _get_win32_user32()
+    if win is None or not hwnd:
+        return False
+    user32, _, _ = win
+    return bool(user32.IsWindow(hwnd))
+
+
+def find_g3_window() -> Optional[int]:
+    """Tìm cửa sổ DJI Goggle 3 LiveView đang mở (ưu tiên cửa sổ không thu nhỏ)."""
+    win = _get_win32_user32()
+    if win is None:
+        return None
+    user32, enum_proc, ct = win
+    matches = []
+    title_buf = ct.create_unicode_buffer(256)
+
+    @enum_proc
+    def visit(hwnd, _):
+        if user32.IsWindowVisible(hwnd) and user32.GetWindowTextW(hwnd, title_buf, len(title_buf)):
+            normalized = " ".join(title_buf.value.casefold().split())
+            if normalized in _G3_TITLES:
+                matches.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return min(matches, key=is_window_minimized, default=None)
+
+
+class _WindowsCaptureAdapter:
+    """Adapter bọc thư viện windows-capture (Windows Graphics Capture API, hỗ trợ tới 60 FPS)."""
+
+    def __init__(self, hwnd: int, min_interval_sec: float = 0.015):
+        from windows_capture import WindowsCapture
+
+        self.latest: Optional[Tuple[float, np.ndarray]] = None
+        self.closed = threading.Event()
+        self._capture = WindowsCapture(window_hwnd=hwnd, cursor_capture=False)
+        next_frame = 0.0
+
+        @self._capture.event
+        def on_frame_arrived(frame, _control):
+            nonlocal next_frame
+            now = time.monotonic()
+            if now >= next_frame:
+                self.latest = (now, frame.frame_buffer.copy())
+                next_frame = now + min_interval_sec
+
+        @self._capture.event
+        def on_closed():
+            self.closed.set()
+
+        self._control = self._capture.start_free_threaded()
+
+    def ended(self) -> bool:
+        return self.closed.is_set() or self._control.is_finished()
+
+    def close(self):
+        if not self._control.is_finished():
+            self._control.stop()
+
+
+@StreamReceiverFactory.register("g3")
+class G3WindowStreamReceiver(BaseStreamReceiver):
+    """
+    Bộ thu video trực tiếp từ ứng dụng DJI Goggle 3 LiveView trên Windows
+    qua Windows Graphics Capture API.
+    Hỗ trợ bảo toàn trạng thái live (`Frame Hold` & giữ Memory Bank khi cửa sổ
+    thu nhỏ hoặc mất khung hình tạm thời, tự động kết nối lại nếu cửa sổ mở lại).
+    """
+
+    def __init__(
+        self,
+        source: Any = "g3",
+        stale_timeout_sec: float = 2.0,
+        min_interval_sec: float = 0.015,
+        read_wait_sec: float = 0.06,
+        crop_ui_chrome: bool = True,
+        crop_top_ratio: float = 0.075,
+        crop_bottom_ratio: float = 0.11,
+        window_finder=None,
+        minimized_checker=None,
+        open_checker=None,
+        capture_factory=None,
+        **kwargs
+    ):
+        super().__init__(source)
+        self.name = "goggles3_liveview"
+        self.is_live = True
+        self.fps = 60.0
+        self.measured_fps: float = 0.0
+        self.stale_timeout_sec = stale_timeout_sec
+        self.min_interval_sec = min_interval_sec
+        self.read_wait_sec = max(0.005, float(read_wait_sec))
+        self.crop_ui_chrome = bool(crop_ui_chrome)
+        self.crop_top_ratio = max(0.0, min(0.25, float(crop_top_ratio)))
+        self.crop_bottom_ratio = max(0.0, min(0.25, float(crop_bottom_ratio)))
+        self._find_window = window_finder or find_g3_window
+        self._is_minimized = minimized_checker or is_window_minimized
+        self._is_open = open_checker or is_window_open
+        self._capture_factory = capture_factory or (
+            lambda hwnd: _WindowsCaptureAdapter(hwnd, min_interval_sec=self.min_interval_sec)
+        )
+
+        self.hwnd: Optional[int] = None
+        self.status: str = "idle"  # idle|missing|minimized|waiting|live|closed|dependencies|error
+        self._adapter: Any = None
+        self._running: bool = False
+        self._last_captured_ts: float = 0.0
+
+    def _start_capture_for_hwnd(self, hwnd: int) -> bool:
+        try:
+            self._adapter = self._capture_factory(hwnd)
+            self.hwnd = hwnd
+            self._last_captured_ts = 0.0
+            return True
+        except ImportError:
+            self.status = "dependencies"
+            print("[!] [G3Receiver] Thiếu thư viện 'windows-capture'. Cài bằng: pip install windows-capture==2.0.1")
+            return False
+        except Exception as e:
+            self.status = "error"
+            print(f"[!] [G3Receiver] Lỗi khởi động Windows Capture: {e}")
+            return False
+
+    def _crop_ui(self, frame: np.ndarray) -> np.ndarray:
+        """Cắt sạch thanh tiêu đề trên (~7.5%) và thanh điều khiển dưới (~11%) của cửa sổ Goggle 3 LiveView."""
+        if not self.crop_ui_chrome or frame.ndim < 2 or frame.shape[0] < 240:
+            return frame
+        h = frame.shape[0]
+        top = int(round(h * self.crop_top_ratio))
+        bot = int(round(h * self.crop_bottom_ratio))
+        if (h - top - bot) < 120:
+            return frame
+        return frame[top : h - bot, :]
+
+    def open(self) -> bool:
+        hwnd = self._find_window()
+        if hwnd is None:
+            self.status = "missing"
+            print("[!] [G3Receiver] Không tìm thấy cửa sổ 'Goggle 3 LiveView'. Hãy mở app G3 và bấm Connect trước.")
+            return False
+        if self._is_minimized(hwnd):
+            self.status = "minimized"
+            print("[!] [G3Receiver] Cửa sổ 'Goggle 3 LiveView' đang bị thu nhỏ. Hãy khôi phục cửa sổ.")
+            return False
+        if not self._start_capture_for_hwnd(hwnd):
+            return False
+
+        self._running = True
+        self.status = "waiting"
+        # Đợi tối đa 2.5s lấy frame đầu để xác định kích thước width x height
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and self._running:
+            latest = getattr(self._adapter, "latest", None)
+            if latest is not None:
+                _, raw = latest
+                cropped = self._crop_ui(raw)
+                self.height, self.width = cropped.shape[:2]
+                self.status = "live"
+                return True
+            if self._adapter.ended():
+                self.status = "closed"
+                self.release()
+                return False
+            time.sleep(0.03)
+
+        # Vẫn mở thành công ở trạng thái waiting (cho phép Frame Hold & Web UI báo đang chờ tín hiệu G3)
+        if self.width == 0 or self.height == 0:
+            self.width, self.height = 1280, 720
+        return True
+
+    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+        if not self._running or self._adapter is None:
+            return False, None
+
+        if self.hwnd is None or not self._is_open(self.hwnd):
+            self.status = "missing"
+            return False, None
+
+        if self._is_minimized(self.hwnd):
+            self.status = "minimized"
+            time.sleep(0.05)
+            return False, None
+
+        if self._adapter.ended():
+            self.status = "closed"
+            return False, None
+
+        # Chờ chủ động trong cửa sổ ngắn (read_wait_sec ~60ms) để nhận frame mới ngay khi đến,
+        # tránh trả False sớm khiến vòng lặp GCS bị phạt ngủ 60ms Frame Hold và sụt FPS thực tế.
+        deadline = time.monotonic() + self.read_wait_sec
+        while True:
+            latest = getattr(self._adapter, "latest", None)
+            now = time.monotonic()
+            if latest is None or (now - latest[0]) > self.stale_timeout_sec:
+                self.status = "waiting"
+                time.sleep(0.03)
+                return False, None
+
+            captured_ts, raw = latest
+            if captured_ts > self._last_captured_ts:
+                break
+
+            if now >= deadline or not self._running or self._adapter.ended() or self._is_minimized(self.hwnd):
+                return False, None
+            time.sleep(0.002)
+
+        if self._last_captured_ts > 0.0:
+            delta_s = captured_ts - self._last_captured_ts
+            if 0.005 <= delta_s <= 1.0:
+                inst = 1.0 / delta_s
+                self.measured_fps = inst if self.measured_fps == 0.0 else (0.85 * self.measured_fps + 0.15 * inst)
+                self.fps = round(max(5.0, min(60.0, self.measured_fps)), 1)
+        self._last_captured_ts = captured_ts
+        cropped = self._crop_ui(raw)
+        if cropped.ndim == 3 and cropped.shape[2] == 4:
+            frame = cv2.cvtColor(cropped, cv2.COLOR_BGRA2BGR)
+        else:
+            frame = cropped.copy()
+
+        self.height, self.width = frame.shape[:2]
+        self.status = "live"
+        return True, frame
+
+    def is_opened(self) -> bool:
+        return self._running
+
+    def release(self):
+        self._running = False
+        if self._adapter is not None:
+            try:
+                self._adapter.close()
+            except Exception:
+                pass
+            self._adapter = None
+        self.hwnd = None

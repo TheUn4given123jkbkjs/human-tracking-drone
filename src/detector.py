@@ -4,20 +4,25 @@ Tự động khám phá động các mô hình từ thư mục models/ (Dynamic 
 """
 
 import os
+import logging
 from pathlib import Path
-from typing import Optional, Union, Any, Dict, Tuple
+from typing import Optional, Union, Any, Dict, Tuple, List
 import numpy as np
+import torch
 
 # Đảm bảo cache cục bộ cho Ultralytics
 os.environ["YOLO_CONFIG_DIR"] = os.path.abspath("./Ultralytics")
 from ultralytics import YOLO
 from src.config import MODELS_DIR, DEFAULT_MODEL, DEFAULT_CONF, DEFAULT_IOU, DEFAULT_IMGSZ, DEFAULT_DEVICE
 
+PERSON_CLASS_NAMES = {"person", "pedestrian", "people", "human", "người", "nguoi"}
+
 
 class UAVDetector:
     """
     Lớp đóng gói mô hình phát hiện người từ UAV (UAV Human Detector).
     Cơ chế Dynamic Discovery: Tự động quét các thư mục trong models/ mà không cần hardcode alias.
+    Hỗ trợ tự động hạ cấp Precision an toàn: GPU FP16 -> GPU FP32 -> CPU FP32.
     """
 
     def __init__(
@@ -26,15 +31,52 @@ class UAVDetector:
         conf_thresh: float = DEFAULT_CONF,
         iou_thresh: float = DEFAULT_IOU,
         imgsz: int = DEFAULT_IMGSZ,
-        device: str = DEFAULT_DEVICE
+        device: str = DEFAULT_DEVICE,
+        use_fp16: bool = False
     ):
         self.model_name, self.model_path = self._resolve_model(model_path)
         self.conf_thresh = conf_thresh
         self.iou_thresh = iou_thresh
         self.imgsz = imgsz
-        self.device = device
-        
+        # Tự động fallback về CPU nếu máy không có CUDA
+        if str(device).lower() != "cpu" and not torch.cuda.is_available():
+            print("[!] [UAVDetector] Không phát hiện GPU CUDA khả dụng -> Tự động chuyển sang CPU FP32.")
+            self.device = "cpu"
+        else:
+            self.device = device
+        self.use_fp16 = bool(use_fp16) and (str(self.device).lower() != "cpu")
+
         self.model = self._load_model()
+        self.person_classes: Optional[List[int]] = self._detect_person_classes()
+
+    @property
+    def backend_label(self) -> str:
+        """Nhãn phần cứng & độ chính xác đang vận hành (GPU FP16 / GPU FP32 / CPU FP32)."""
+        if str(self.device).lower() == "cpu":
+            return "CPU FP32"
+        return "GPU FP16" if self.use_fp16 else "GPU FP32"
+
+    def _detect_person_classes(self) -> Optional[List[int]]:
+        """Nếu mô hình có nhiều lớp (ví dụ COCO 80 lớp), tự lọc đúng các lớp người."""
+        names = getattr(self.model, "names", None)
+        if not isinstance(names, dict) or len(names) <= 1:
+            return None
+        matched = [idx for idx, nm in names.items() if str(nm).strip().casefold() in PERSON_CLASS_NAMES]
+        return matched if matched else None
+
+    def _fallback_precision(self) -> bool:
+        """Hạ cấp độ chính xác an toàn: GPU FP16 -> GPU FP32 -> CPU FP32."""
+        if str(self.device).lower() == "cpu":
+            return False
+        prev = self.backend_label
+        if self.use_fp16:
+            self.use_fp16 = False
+        else:
+            self.device = "cpu"
+        logging.warning("[UAVDetector] %s lỗi thực thi -> Tự động hạ cấp sang %s", prev, self.backend_label)
+        print(f"[!] [UAVDetector] {prev} lỗi -> Tự động chuyển sang {self.backend_label}.")
+        self.model = self._load_model()
+        return True
 
     @staticmethod
     def list_models() -> Dict[str, str]:
@@ -95,12 +137,43 @@ class UAVDetector:
             return 9465567 if "yolo26s" in self.model_name else 2533886
 
     def predict(self, frame: np.ndarray) -> Any:
-        """Chạy dự đoán nhận diện trên một khung hình."""
-        return self.model.predict(
-            source=frame,
-            conf=self.conf_thresh,
-            iou=self.iou_thresh,
-            imgsz=self.imgsz,
-            device=self.device,
-            verbose=False
-        )[0]
+        """Chạy dự đoán nhận diện trên một khung hình (kèm tự động hạ cấp Precision an toàn)."""
+        while True:
+            try:
+                kwargs: Dict[str, Any] = {
+                    "source": frame,
+                    "conf": self.conf_thresh,
+                    "iou": self.iou_thresh,
+                    "imgsz": self.imgsz,
+                    "device": self.device,
+                    "half": self.use_fp16,
+                    "verbose": False,
+                }
+                if self.person_classes is not None:
+                    kwargs["classes"] = self.person_classes
+                return self.model.predict(**kwargs)[0]
+            except (AssertionError, RuntimeError, NotImplementedError):
+                if not self._fallback_precision():
+                    raise
+
+    def track_safe(self, frame: np.ndarray, tracker_cfg: str, persist: bool = True) -> Any:
+        """Chạy suy luận + bám vết an toàn với cơ chế fallback GPU FP16 -> GPU FP32 -> CPU FP32."""
+        while True:
+            try:
+                kwargs: Dict[str, Any] = {
+                    "source": frame,
+                    "persist": persist,
+                    "tracker": tracker_cfg,
+                    "conf": self.conf_thresh,
+                    "iou": self.iou_thresh,
+                    "imgsz": self.imgsz,
+                    "device": self.device,
+                    "half": self.use_fp16,
+                    "verbose": False,
+                }
+                if self.person_classes is not None:
+                    kwargs["classes"] = self.person_classes
+                return self.model.track(**kwargs)[0]
+            except (AssertionError, RuntimeError, NotImplementedError):
+                if not self._fallback_precision():
+                    raise
