@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Drone Dashboard</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="geometry.js"></script>
+  <script defer src="dashboard.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><canvas id="brand" width="80" height="80" aria-hidden="true"></canvas><span>Drone Dashboard</span></div>
+    <nav class="segments" aria-label="Mode" data-aria="mode">
+      <button id="demoTab" data-i="demo" aria-pressed="true">Ukázka</button>
+      <button id="liveTab" data-i="live" aria-pressed="false">Živý režim</button>
+    </nav>
+    <div class="top-actions">
+      <div class="language">
+        <button id="vi" aria-pressed="true" aria-label="Tiếng Việt">VI</button>
+        <button id="en" aria-pressed="false" aria-label="English">EN</button>
+        <button id="cs" aria-pressed="false" aria-label="Čeština">CS</button>
+      </div>
+      <button id="fullscreen" type="button" data-i="fullscreen">Celá obrazovka</button>
+    </div>
+  </header>
+  <main>
+    <section class="intro">
+      <div><p class="context" id="context"></p><h1 id="heading">Záchrana při povodních</h1></div>
+      <div class="intro-actions">
+        <button class="primary" id="play" type="button">Spustit ukázku</button>
+        <button class="primary" id="locate" type="button" data-i="locate" hidden>Aktuální poloha</button>
+        <button id="droneConnBtn" type="button" data-i="droneConnBtn" hidden>Kết nối Drone</button>
+        <button id="videoAiBtn" type="button" data-i="videoAiBtn" hidden>Video &amp; AI</button>
+        <button id="mapSettings" type="button" data-i="mapSettings" hidden>Nastavení mapy</button>
+      </div>
+    </section>
+    <div class="panels" id="panels">
+      <section class="panel map-panel">
+        <header class="panel-heading"><h2 data-i="missionMap">Mapa mise</h2><span class="chip" id="mapMode"></span>
+          <select id="basemap" data-aria="basemap" aria-label="Mapový podklad" hidden>
+            <option value="satellite" data-i="satellite">Satelitní mapa</option>
+            <option value="street" data-i="osm">OpenStreetMap</option>
+            <option value="grid" data-i="grid">Souřadnicová síť</option>
+          </select>
+        </header>
+        <div id="tools" class="tools" hidden>
+          <button id="pan" data-i="pan" aria-pressed="true">Posun</button>
+          <button id="waypoints" data-i="waypoints" aria-pressed="false">Body trasy</button>
+          <button id="area" data-i="area" aria-pressed="false">Oblast průzkumu</button>
+          <span class="divider"></span>
+          <button id="undo" data-i="undo" disabled>Zpět</button>
+          <button id="save" data-i="save" disabled>Uložit trasu</button>
+          <label class="import"><span data-i="load">Načíst trasu</span><input type="file" id="load" accept="application/json,.json"></label>
+        </div>
+        <div id="mapStage" class="map-stage" data-tool="pan">
+          <div id="tiles" aria-hidden="true"></div>
+          <canvas id="map" tabindex="0" data-aria="missionMap" aria-label="Mapa mise"></canvas>
+          <div class="map-overlay" id="mapOverlay"><p id="mapInstruction"></p></div>
+          <div class="zoom" id="zoom" hidden>
+            <button id="plus" type="button" aria-label="Přiblížit" data-aria="zoomIn">+</button>
+            <input type="range" id="zoomRange" min="3" max="19" value="17" data-aria="zoomLevel" aria-label="Měřítko mapy">
+            <button id="minus" type="button" aria-label="Oddálit" data-aria="zoomOut">−</button>
+            <output id="zoomValue">17</output>
+          </div>
+          <a id="attribution" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer" hidden>© OpenStreetMap contributors</a>
+        </div>
+        <div class="map-footer" id="demoLegend"><span><i class="sample planned"></i><span data-i="planned">Plánovaná trasa</span></span><span><i class="sample flown"></i><span data-i="flown">Prohledaná trasa</span></span><span><i class="sample area"></i><span data-i="searchArea">Oblast průzkumu</span></span></div>
+        <div class="map-footer" id="liveInfo" hidden><span id="coordinates">—</span><span id="gpsState" role="status"></span><span id="routeStats"></span></div>
+      </section>
+      <div id="splitHandle" class="split-handle" role="separator" aria-orientation="vertical" tabindex="0" data-aria="resizeSplit" aria-label="Kéo để chỉnh tỉ lệ Video / Bản đồ" hidden></div>
+      <section class="panel video-panel">
+        <header class="panel-heading">
+          <h2 id="cameraTitle">Letecký pohled</h2>
+          <div class="heading-right">
+            <span class="chip" id="cameraMode"></span>
+            <select id="videoFit" data-aria="videoFitAria" aria-label="Chế độ co giãn video" hidden>
+              <option value="contain" data-i="fitContain" selected>Giữ nguyên tỷ lệ (nền đen)</option>
+              <option value="cover" data-i="fitCover">Phủ kín (không méo)</option>
+              <option value="fill" data-i="fitFill">Ép vừa khung</option>
+            </select>
+          </div>
+        </header>
+        <div class="video-stage">
+          <canvas id="preview" aria-hidden="true"></canvas>
+          <img id="video" alt="" hidden>
+          <div class="video-empty" id="videoEmpty" hidden>
+            <strong id="videoEmptyTitle" data-i="g3Title">Goggles 3</strong>
+            <p id="videoMessage"></p>
+            <button id="startCamera" class="primary" data-i="capture">Připojit obraz G3</button>
+          </div>
+        </div>
+        <div class="status-block" id="missionStatus">
+          <div id="statusMark" class="status-mark" aria-hidden="true"></div>
+          <div><h3 id="phaseTitle"></h3><p id="phaseBody"></p></div>
+        </div>
+        <div class="status-block" id="cameraStatus" hidden>
+          <div id="camMark" class="status-mark video-mark" aria-hidden="true"></div>
+          <div><h3 id="captureState"></h3><p id="cameraNoteText" data-i="cameraNote">Detekce osob se zobrazuje v obrazu.</p></div>
+          <div class="cam-actions">
+            <button id="unlockTarget" type="button" data-i="unlockBtn" hidden>Unlock</button>
+            <button id="stopCamera" data-i="stopCamera" hidden>Zastavit</button>
+          </div>
+        </div>
+      </section>
+    </div>
+    <section class="timeline" id="timeline">
+      <div class="steps">
+        <button data-time="0"><span>01</span><strong data-i="scan">Průzkum oblasti</strong></button>
+        <button data-time="11"><span>02</span><strong data-i="detect">Detekce osoby</strong></button>
+        <button data-time="21"><span>03</span><strong data-i="deliver">Předání pomoci</strong></button>
+      </div>
+      <div class="time-control"><input id="seek" type="range" min="0" max="30" step=".05" value="0" data-aria="seek" aria-label="Čas ukázky"><output id="time">0:00 / 0:30</output></div>
+    </section>
+    <p class="notice" id="notice" role="status"></p>
+  </main>
+  <dialog id="settings">
+    <form id="settingsForm">
+      <h2 data-i="mapSettings">Nastavení mapy</h2>
+      <p data-i="settingsNote">Souřadnice slouží k nastavení středu mapy.</p>
+      <div class="fields">
+        <label><span data-i="lat">Zeměpisná šířka</span><input id="lat" type="number" min="-85" max="85" step="any"></label>
+        <label><span data-i="lon">Zeměpisná délka</span><input id="lon" type="number" min="-180" max="180" step="any"></label>
+      </div>
+      <p class="subtle" data-i="onlineNote">Online podklad předává serveru oblast zobrazenou na mapě.</p>
+      <p id="settingsError" class="error" role="status"></p>
+      <div class="dialog-actions"><button type="button" id="cancelSettings" data-i="cancel">Zrušit</button><button class="primary" data-i="apply">Použít</button></div>
+    </form>
+  </dialog>
+  <dialog id="videoAiDialog">
+    <form id="videoAiForm">
+      <h2 data-i="videoAiBtn">Video &amp; AI</h2>
+      <p data-i="videoAiNote">Chọn nguồn hình ảnh đầu vào và mô hình nhận diện bám vết YOLO26.</p>
+      <div class="fields">
+        <label><span data-i="sourceLabel">Nguồn video</span>
+          <select id="sourceType">
+            <option value="rtsp" data-i="srcRtsp" selected>Wi-Fi RTSP</option>
+            <option value="file" data-i="srcFile">Video mẫu</option>
+            <option value="camera" data-i="srcCam">Webcam</option>
+            <option value="g3" data-i="srcG3">DJI Goggles 3</option>
+          </select>
+        </label>
+        <label><span data-i="modelLabel">Mô hình AI</span>
+          <select id="modelSelect"></select>
+        </label>
+      </div>
+      <div class="fields" id="sourceExtraRow" style="margin-top:.6rem">
+        <label id="videoSelectWrap" style="grid-column:1/-1" hidden><span data-i="videoFileLabel">Tệp video mẫu</span>
+          <select id="videoSelect"></select>
+        </label>
+        <label id="sourceInputWrap" style="grid-column:1/-1"><span id="sourceInputLabel" data-i="rtspUrlLabel">Địa chỉ luồng RTSP</span>
+          <input id="sourceInput" type="text" value="rtsp://192.168.4.1:8554/live" placeholder="rtsp://192.168.4.1:8554/live">
+        </label>
+      </div>
+      <p id="g3HintText" class="subtle" style="margin-top:.55rem" data-i="g3HintNote" hidden>Mở ứng dụng Goggle 3 LiveView và bấm Connect trước khi bật AI.</p>
+      <div class="dialog-checks" style="margin-top:.65rem">
+        <label><input id="useMemory" type="checkbox" checked><span data-i="memBank">Memory Bank (Re-ID)</span></label>
+        <label><input id="recordVideo" type="checkbox"><span data-i="recH264">Ghi H.264</span></label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="closeVideoAiDialog" data-i="cancel">Đóng</button>
+        <button class="primary" type="submit" data-i="applyAndStart">Áp dụng &amp; Bật AI</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="droneConnDialog">
+    <div id="droneConnContent">
+      <div class="dialog-section-head">
+        <h2 data-i="droneConnBtn">Kết nối Drone</h2>
+        <span class="chip" id="c2Badge">DISCONNECTED</span>
+      </div>
+      <p data-i="droneConnNote">Quét sóng Wi-Fi của Drone (có hỗ trợ mật khẩu), tìm Drone UDP trong mạng hoặc chạy mô phỏng cục bộ.</p>
+      <div class="dialog-row">
+        <select id="c2Mode" aria-label="Drone link mode">
+          <option value="udp" data-i="c2Udp">Wi-Fi / LAN (Quét tự động)</option>
+          <option value="mock" data-i="c2Mock">Mô phỏng cục bộ (Mock)</option>
+        </select>
+        <button id="scanDrones" class="primary" type="button" data-i="scanBtn">Quét lại</button>
+        <button id="connectDrone" class="primary" type="button" data-i="c2Connect" hidden>Kết nối</button>
+        <button id="disconnectDrone" type="button" data-i="c2Disconnect" hidden>Ngắt</button>
+        <button id="pingDrone" type="button" hidden>Ping</button>
+        <button id="unlockDialogBtn" type="button" data-i="unlockBtn" hidden>Mở khóa</button>
+      </div>
+      <div id="scanResults" class="scan-list" style="margin-top:.65rem"></div>
+      <details id="manualIpWrap" class="manual-ip" style="margin-top:.6rem">
+        <summary data-i="manualIpTitle">Nhập IP thủ công (Nâng cao)</summary>
+        <div class="dialog-row" style="margin-top:.45rem">
+          <input id="c2Host" type="text" value="192.168.4.1" placeholder="Drone IP" style="width:136px">
+          <input id="c2Port" type="number" value="14555" min="1" max="65535" placeholder="Port" style="width:82px">
+          <button id="connectManualDrone" type="button" data-i="c2Connect">Kết nối</button>
+        </div>
+      </details>
+      <div class="dialog-metrics" style="margin-top:.7rem">
+        <span>RTT: <strong id="c2Rtt">—</strong></span>
+        <span>TX/RX: <strong id="c2TxRx">0/0</strong></span>
+        <span>FSM: <strong id="c2Fsm">SEARCH_ALL_IDS</strong></span>
+        <span>LOCK: <strong id="c2Locked">—</strong></span>
+        <span>Δx,Δy: <strong id="c2Offset">—</strong></span>
+      </div>
+      <p class="c2-ack" id="c2AckMsg" role="status" style="margin-top:.45rem"></p>
+      <div class="dialog-actions">
+        <button type="button" id="closeDroneConnDialog" class="primary" data-i="cancel">Đóng</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

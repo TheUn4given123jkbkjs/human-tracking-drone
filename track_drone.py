@@ -73,13 +73,13 @@ def parse_args():
         "--source",
         type=str,
         default="data/gettyimages-1345327468-640_adpp.mp4",
-        help="Nguồn video đầu vào: đường dẫn file .mp4, camera index (0, 1), hoặc luồng Wi-Fi RTSP drone (rtsp://...)"
+        help="Nguồn video đầu vào: đường dẫn file .mp4, camera index (0, 1), 'g3' (DJI Goggles 3 LiveView), hoặc luồng Wi-Fi RTSP drone (rtsp://...)"
     )
     parser.add_argument(
         "--stream-type",
         type=str,
         default="auto",
-        help="Loại/Giao thức nguồn video: 'auto' (tự nhận diện), 'camera' (webcam laptop), 'rtsp' (Wi-Fi drone RTSP/UDP), 'file' (tệp video), hoặc tên class đăng ký mới"
+        help="Loại/Giao thức nguồn video: 'auto' (tự nhận diện), 'g3' (DJI Goggles 3 LiveView), 'camera' (webcam), 'rtsp' (Wi-Fi RTSP/UDP), 'file' (tệp video), hoặc tên class đăng ký mới"
     )
     parser.add_argument(
         "--receiver-module",
@@ -202,6 +202,8 @@ def main():
     # Tự động hóa xử lý khi chỉ định stream-type mà không truyền source
     if args.stream_type == "camera" and args.source == "data/gettyimages-1345327468-640_adpp.mp4":
         args.source = "0"
+    elif args.stream_type == "g3" and args.source == "data/gettyimages-1345327468-640_adpp.mp4":
+        args.source = "g3"
     elif args.stream_type == "rtsp" and args.source == "data/gettyimages-1345327468-640_adpp.mp4":
         raise ValueError("[!] Khi sử dụng '--stream-type rtsp', bạn cần cung cấp URL luồng drone qua cờ '--source' (ví dụ: --source rtsp://192.168.1.1:8554/live).")
 
@@ -240,7 +242,12 @@ def main():
     # - Nếu là live stream (camera 0, rtsp://...): Tự động BẬT cửa sổ theo dõi P2
     # - Nếu là file video: Mặc định chạy nền ghi video, trừ khi người dùng chỉ định --view
     src_str = str(args.source).strip().lower()
-    is_live_source = src_str.isdigit() or any(src_str.startswith(p) for p in ["rtsp://", "rtsps://", "udp://", "http://", "https://"])
+    is_live_source = (
+        src_str.isdigit()
+        or src_str in ("g3", "goggles3", "goggle3", "goggles_3")
+        or str(args.stream_type).lower() in ("g3", "camera", "rtsp")
+        or any(src_str.startswith(p) for p in ["rtsp://", "rtsps://", "udp://", "http://", "https://"])
+    )
     should_view = is_live_source if args.view is None else args.view
 
     # 6. Thực thi bám vết

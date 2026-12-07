@@ -1,0 +1,1033 @@
+"""
+Backend Web GCS Dashboard Hợp Nhất (Unified Ground Control Station Server).
+
+Tích hợp trực tiếp lõi AI của dự án (YOLO26 Native NMS-Free + ByteTrack/BoT-SORT
++ Appearance Memory Bank + OCM + Frame Hold/Auto-Reconnect) cùng:
+- Đa nguồn Video Downlink: DJI Goggles 3 ('g3'), Webcam ('camera'), Wi-Fi RTSP ('rtsp'), Video File ('file').
+- Luồng hiển thị Web MJPEG real-time (/api/stream, ~25-30 FPS) kèm fallback (/api/frame).
+- Kênh Tín hiệu C2 2 chiều độc lập (src/drone_link.py): UDP JSON (ESP32/Pi) & Local Mock Drone.
+- Tương tác Click-to-Lock trực tiếp trên khung video (/api/target/click -> LockTargetCommand -> ACK).
+"""
+
+import argparse
+import json
+import logging
+import os
+import queue
+import subprocess
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.error import URLError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import ProxyHandler, build_opener
+
+_DIRECT_OPENER = build_opener(ProxyHandler({}))
+
+import cv2
+import numpy as np
+
+from src.bbox_stabilizer import BBoxStabilizer, GlobalMotionEstimator
+from src.config import DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, DEFAULT_TRACKER
+from src.detector import UAVDetector
+from src.drone_link import (
+    BaseDroneLink,
+    DroneLinkFactory,
+    connect_wifi_ssid,
+    discover_udp_drones,
+    scan_wifi_networks,
+)
+from src.pipeline import H264VideoWriter
+from src.stream_receiver import BaseStreamReceiver, StreamReceiverFactory
+from src.target_protocol import DroneFlightState
+from src.tracker import UAVTracker
+from src.visualizer import TrackingVisualizer
+
+ROOT = Path(__file__).resolve().parent.parent
+WEB_DIR = ROOT / "web"
+DATA_DIR = ROOT / "data"
+RUNTIME_DIR = ROOT / "runtime"
+
+os.environ.setdefault("YOLO_CONFIG_DIR", str(ROOT / "Ultralytics"))
+os.environ.setdefault("YOLO_AUTOINSTALL", "false")
+
+
+class _AsyncVideoRecorder:
+    """Bọc H264VideoWriter trên luồng nền không đồng bộ để không chặn vòng lặp AI và đồng bộ FPS thực."""
+
+    def __init__(
+        self,
+        path: str,
+        fps: float,
+        width: int,
+        height: int,
+        crf: int = 18,
+        max_queue: int = 32,
+        use_wall_clock: bool = False,
+    ):
+        self._writer = H264VideoWriter(
+            path, fps=fps, width=width, height=height, crf=crf, use_wall_clock=use_wall_clock
+        )
+        self._q: "queue.Queue[Optional[Tuple[np.ndarray, Optional[float]]]]" = queue.Queue(
+            maxsize=max(4, int(max_queue))
+        )
+        self._closed = False
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while True:
+            item = self._q.get()
+            if item is None:
+                break
+            frame, ts = item
+            try:
+                self._writer.write(frame, timestamp_sec=ts)
+            except Exception:
+                logging.exception("Async H264 write error")
+
+    def write(self, frame: np.ndarray, timestamp_sec: Optional[float] = None):
+        if self._closed:
+            return
+        payload = (frame.copy(), timestamp_sec)
+        try:
+            self._q.put_nowait(payload)
+        except queue.Full:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._q.put_nowait(payload)
+            except queue.Full:
+                pass
+
+    def queue_size(self) -> int:
+        return self._q.qsize()
+
+    def release(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._q.put(None, timeout=2.0)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=5.0)
+        self._writer.release()
+
+
+class GCSPipelineWorker:
+    """
+    Điều phối luồng xử lý AI thời gian thực + Kênh C2 cho Web GCS Dashboard.
+    Giữ nguyên Memory Bank & Frame Hold khi mất khung hình tạm thời.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._frame_cond = threading.Condition()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+        self._latest_jpeg: Optional[bytes] = None
+        self._frame_seq: int = 0
+        self._last_detections: List[Dict[str, Any]] = []
+        self._frame_size: Tuple[int, int] = (0, 0)  # (width, height)
+
+        self._tracker: Optional[UAVTracker] = None
+        self._drone_link: Optional[BaseDroneLink] = None
+        self._telemetry_sink: Any = None
+
+        self._config: Dict[str, Any] = {
+            "source_type": "g3",
+            "source": "g3",
+            "model": DEFAULT_MODEL,
+            "tracker": DEFAULT_TRACKER,
+            "use_memory": True,
+            "record": False,
+        }
+        self._status: Dict[str, Any] = {
+            "state": "idle",
+            "people": 0,
+            "fps": 0.0,
+            "inf_ms": 0.0,
+            "post_ms": 0.0,
+            "reid_count": 0,
+            "model": DEFAULT_MODEL,
+            "backend": "",
+            "source_type": "g3",
+            "source": "g3",
+            "frame_w": 0,
+            "frame_h": 0,
+            "locked_id": None,
+            "fsm_state": DroneFlightState.SEARCH_ALL_IDS.value,
+            "center_offset": None,
+            "recording": False,
+            "record_path": None,
+            "message": "",
+        }
+
+    def attach_telemetry_sink(self, sink: Any):
+        """Gắn module Debug Dashboard bên ngoài (src/debug_dashboard.py) để nhận dữ liệu khung hình."""
+        with self._lock:
+            self._telemetry_sink = sink
+
+    # --- Quản lý Video & AI Pipeline ---
+
+    def start_camera(self, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        self.stop_camera()
+        with self._lock:
+            merged = dict(self._config)
+            if cfg:
+                for k in ("source_type", "source", "model", "tracker", "use_memory", "record"):
+                    if k in cfg and cfg[k] is not None:
+                        merged[k] = cfg[k]
+            st = str(merged.get("source_type", "g3")).strip().lower()
+            src = str(merged.get("source", "")).strip()
+            if st == "g3":
+                src = "g3"
+            elif st == "camera" and not src:
+                src = "0"
+            elif st == "file" and not src:
+                vids = list_sample_videos()
+                src = vids[0] if vids else "data/gettyimages-2281108543-640_adpp.mp4"
+            merged["source_type"] = st
+            merged["source"] = src
+            self._config = merged
+
+            self._stop_event.clear()
+            self._latest_jpeg = None
+            self._last_detections = []
+            self._status.update({
+                "state": "starting",
+                "people": 0,
+                "fps": 0.0,
+                "inf_ms": 0.0,
+                "post_ms": 0.0,
+                "reid_count": 0,
+                "model": merged["model"],
+                "source_type": st,
+                "source": src,
+                "recording": bool(merged.get("record", False)),
+                "record_path": None,
+                "message": "",
+            })
+            self._thread = threading.Thread(target=self._run_loop, args=(dict(merged),), daemon=True)
+            self._thread.start()
+            return dict(self._status)
+
+    def stop_camera(self):
+        self._stop_event.set()
+        t = None
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.5)
+        with self._lock:
+            self._thread = None
+            self._tracker = None
+            self._last_detections = []
+            self._status.update({
+                "state": "idle",
+                "people": 0,
+                "fps": 0.0,
+                "recording": False,
+                "message": "",
+            })
+        with self._frame_cond:
+            self._latest_jpeg = None
+            self._frame_cond.notify_all()
+
+    def _publish_frame(self, state: str, jpeg_bytes: Optional[bytes], updates: Dict[str, Any]):
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            self._status["state"] = state
+            self._status.update(updates)
+        if jpeg_bytes is not None:
+            with self._frame_cond:
+                self._latest_jpeg = jpeg_bytes
+                self._frame_seq += 1
+                self._frame_cond.notify_all()
+
+    @staticmethod
+    def _encode_jpeg(frame: np.ndarray, max_dim: int = 960, quality: int = 78) -> bytes:
+        h, w = frame.shape[:2]
+        scale = min(1.0, max_dim / float(max(w, h)))
+        if scale < 1.0:
+            frame = cv2.resize(frame, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_LINEAR)
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        return buf.tobytes() if ok else b""
+
+    def _draw_hold_banner(self, frame: np.ndarray, reason: str, elapsed_s: float) -> np.ndarray:
+        overlay = (frame.astype(np.float32) * 0.65).astype(np.uint8)
+        h, w = overlay.shape[:2]
+        banner_h = 46
+        cv2.rectangle(overlay, (0, h // 2 - banner_h // 2), (w, h // 2 + banner_h // 2), (18, 22, 160), -1)
+        msg = f"[!] {reason} - FRAME HOLD ({elapsed_s:.1f}s)"
+        (tw, th), _ = cv2.getTextSize(msg, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
+        cv2.putText(
+            overlay, msg, (max(12, (w - tw) // 2), h // 2 + th // 2),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA
+        )
+        return overlay
+
+    def _run_loop(self, cfg: Dict[str, Any]):
+        receiver: Optional[BaseStreamReceiver] = None
+        writer: Optional[H264VideoWriter] = None
+        try:
+            st = cfg["source_type"]
+            src = cfg["source"]
+            if st == "file" and not Path(src).is_absolute():
+                src = str((ROOT / src).resolve())
+
+            receiver = StreamReceiverFactory.create(src, stream_type=st)
+            if not receiver.open():
+                err_state = getattr(receiver, "status", "error")
+                if err_state in ("missing", "minimized", "dependencies", "closed"):
+                    self._publish_frame(err_state, None, {"message": f"Nguồn {st}: {err_state}"})
+                else:
+                    self._publish_frame("error", None, {"message": f"Không mở được nguồn {st}: {src}"})
+                return
+
+            detector = UAVDetector(model_path=cfg["model"], use_fp16=True)
+            tracker = UAVTracker(
+                detector=detector,
+                tracker_type=cfg.get("tracker", DEFAULT_TRACKER),
+                use_memory=bool(cfg.get("use_memory", True)),
+            )
+            visualizer = TrackingVisualizer(show_trail=False)
+            motion_est = GlobalMotionEstimator()
+            stabilizer = BBoxStabilizer(
+                fps=receiver.fps or 30.0,
+                min_cutoff=1.2,
+                beta=0.012,
+                max_hold_sec=0.25,
+                occluded_hold_sec=0.45,
+                locked_hold_sec=0.50,
+                hold_drift_frames=2,
+            )
+
+            with self._lock:
+                self._tracker = tracker
+                if self._drone_link is not None and tracker.memory_bank is not None:
+                    self._drone_link.attach_memory_bank(tracker.memory_bank)
+
+            record_path = None
+            ts_tag = time.strftime("%Y%m%d_%H%M%S")
+            session_tag = f"{detector.model_name}_{st}_{ts_tag}"
+            if cfg.get("record"):
+                videos_dir = ROOT / DEFAULT_OUTPUT_DIR
+                videos_dir.mkdir(parents=True, exist_ok=True)
+                record_path = str(videos_dir / f"gcs_{session_tag}.mp4")
+                rec_fps = min(receiver.fps or 30.0, 30.0) if receiver.is_live else min(receiver.fps or 60.0, 60.0)
+                writer = _AsyncVideoRecorder(
+                    record_path,
+                    fps=rec_fps,
+                    width=receiver.width,
+                    height=receiver.height,
+                    crf=18,
+                    use_wall_clock=bool(receiver.is_live),
+                )
+
+            with self._lock:
+                sink = self._telemetry_sink
+            if sink is not None:
+                sink.start_session(session_tag, model=detector.model_name, source_type=st, record_path=record_path)
+
+            last_valid_frame: Optional[np.ndarray] = None
+            lost_start: Optional[float] = None
+            prev_frame_ts: Optional[float] = None
+            frame_idx = 0
+            unique_ids = set()
+            total_reid = 0
+            fps_ema = 0.0
+
+            while not self._stop_event.is_set():
+                t0 = time.perf_counter()
+                ok, frame = receiver.read()
+
+                if not ok or frame is None:
+                    if not receiver.is_live:
+                        # Video file: tự động quay vòng mượt phục vụ demo/triển lãm trên Web App
+                        if hasattr(receiver, "cap") and receiver.cap is not None:
+                            receiver.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                            ok2, frame2 = receiver.read()
+                            if ok2 and frame2 is not None:
+                                frame = frame2
+                            else:
+                                break
+                        else:
+                            break
+                    else:
+                        # Luồng live (G3 / RTSP / Camera): Frame Hold + giữ nguyên Memory Bank
+                        g3_status = getattr(receiver, "status", "waiting")
+                        if g3_status in ("closed", "missing"):
+                            self._publish_frame(g3_status, None, {"message": f"G3: {g3_status}"})
+                            if g3_status == "closed":
+                                return
+                        if lost_start is None:
+                            lost_start = time.perf_counter()
+                        elapsed_lost = time.perf_counter() - lost_start
+                        hold_jpeg = None
+                        if last_valid_frame is not None:
+                            # Tầng 1 (0..1.5s): Silent Frame Hold (kiểu WebRTC Error Concealment)
+                            # giữ nguyên khung hình hợp lệ gần nhất, KHÔNG chớp banner hay ẩn video!
+                            if elapsed_lost < 1.5 and g3_status != "minimized":
+                                hold_jpeg = self._encode_jpeg(last_valid_frame)
+                                pub_state = "live"
+                            else:
+                                banner_txt = "G3 MINIMIZED" if g3_status == "minimized" else "SIGNAL HOLD - RECONNECTING"
+                                hold_jpeg = self._encode_jpeg(self._draw_hold_banner(last_valid_frame, banner_txt, elapsed_lost))
+                                pub_state = "minimized" if g3_status == "minimized" else "hold"
+                        else:
+                            pub_state = g3_status if g3_status in ("minimized", "missing") else "waiting"
+                        self._publish_frame(pub_state, hold_jpeg, {"message": f"Frame Hold ({elapsed_lost:.1f}s)"})
+                        self._stop_event.wait(0.06)
+                        continue
+
+                if lost_start is not None and (time.perf_counter() - lost_start) > 0.5:
+                    prev_frame_ts = None
+                    motion_est.reset()
+                lost_start = None
+                frame_ts = time.perf_counter()
+                if receiver.is_live and prev_frame_ts is not None:
+                    step_dt = max(1.0 / 120.0, min(0.25, frame_ts - prev_frame_ts))
+                else:
+                    step_dt = 1.0 / max(1.0, receiver.fps or 30.0)
+                prev_frame_ts = frame_ts
+
+                frame_idx += 1
+                t_gme0 = time.perf_counter()
+                cam_dx, cam_dy, cam_resp = motion_est.estimate(frame)
+                gme_ms = (time.perf_counter() - t_gme0) * 1000.0
+
+                t_trk0 = time.perf_counter()
+                res = tracker.track(frame, frame_idx=frame_idx, dt=step_dt)
+                track_total_ms = (time.perf_counter() - t_trk0) * 1000.0
+
+                speed = getattr(res, "speed", {}) or {}
+                inf_ms = float(speed.get("inference", 0.0))
+                post_ms = float(speed.get("postprocess", 0.0))
+                mem_track_ms = max(0.0, track_total_ms - inf_ms - post_ms)
+                reacq_list = getattr(res, "reacquired_this_frame", []) or []
+                reacq_ids = [item["track_id"] for item in reacq_list]
+                total_reid += len(reacq_ids)
+
+                # Thu thập BBox thô -> ổn định hóa 1€ Filter + Bù lia camera + Hold theo thời gian thực
+                raw_detections: List[Dict[str, Any]] = []
+                if res.boxes is not None and res.boxes.id is not None and len(res.boxes.id) > 0:
+                    tids = res.boxes.id.int().cpu().tolist()
+                    xyxys = res.boxes.xyxy.cpu().numpy()
+                    confs = res.boxes.conf.cpu().numpy() if res.boxes.conf is not None else [0.0] * len(tids)
+                    for tid, xyxy, cf in zip(tids, xyxys, confs):
+                        raw_detections.append({
+                            "track_id": int(tid),
+                            "bbox": tuple(float(v) for v in xyxy),
+                            "conf": float(cf),
+                        })
+
+                with self._lock:
+                    link = self._drone_link
+                    locked_id = link.locked_target_id if (link is not None and link.connected) else None
+
+                t_stb0 = time.perf_counter()
+                stabilized = stabilizer.update(
+                    frame_idx=frame_idx,
+                    detections=raw_detections,
+                    dt=step_dt,
+                    frame_shape=frame.shape[:2],
+                    is_keyframe=True,
+                    camera_shift=(cam_dx, cam_dy),
+                    locked_id=locked_id,
+                )
+                stab_ms = (time.perf_counter() - t_stb0) * 1000.0
+
+                detections_meta: List[Dict[str, Any]] = []
+                active_ids: List[int] = []
+                locked_bbox = None
+
+                for sd in stabilized:
+                    tid = int(sd["track_id"])
+                    b = tuple(int(round(v)) for v in sd["bbox"])
+                    detections_meta.append({"track_id": tid, "bbox": b, "conf": float(sd["conf"])})
+                    active_ids.append(tid)
+                    unique_ids.add(tid)
+                    if locked_id is not None and tid == locked_id:
+                        locked_bbox = b
+
+                # Cập nhật FSM & vector sai lệch tâm trên kênh Drone C2
+                fsm_state = DroneFlightState.SEARCH_ALL_IDS.value
+                center_offset = None
+                if link is not None and link.connected:
+                    fsm_info = link.update_fsm(
+                        active_ids, frame_idx, locked_bbox=locked_bbox, frame_shape=frame.shape[:2]
+                    )
+                    fsm_state = fsm_info["state"]
+                    locked_id = fsm_info["locked_target_id"]
+                    center_offset = fsm_info["center_offset"]
+
+                # Vẽ BBox đã lọc mượt (Vàng / Vàng Hold / Xanh Re-ID / Đỏ + tâm ngắm Target Lock) + HUD
+                rendered = frame.copy()
+                rendered, _ = visualizer.draw_stabilized_tracks(
+                    rendered, stabilized, reacquired_ids=reacq_ids, locked_id=locked_id
+                )
+                dt = max(1e-4, time.perf_counter() - t0)
+                inst_fps = 1.0 / dt
+                fps_ema = inst_fps if fps_ema == 0.0 else (0.8 * fps_ema + 0.2 * inst_fps)
+
+                rendered = visualizer.draw_hud(
+                    rendered,
+                    model_name=detector.model_name,
+                    tracker_name=tracker.tracker_type,
+                    fps=fps_ema,
+                    inference_ms=inf_ms,
+                    postprocess_ms=post_ms,
+                    active_count=len(active_ids),
+                    unique_total=len(unique_ids),
+                    reacquired_total=total_reid,
+                    locked_id=locked_id,
+                )
+
+                last_valid_frame = rendered
+                if writer is not None:
+                    writer.write(rendered, timestamp_sec=frame_ts)
+
+                t_enc0 = time.perf_counter()
+                jpeg = self._encode_jpeg(rendered)
+                encode_ms = (time.perf_counter() - t_enc0) * 1000.0
+                with self._lock:
+                    self._last_detections = detections_meta
+                    self._frame_size = (frame.shape[1], frame.shape[0])
+                    sink = self._telemetry_sink
+                if sink is not None:
+                    mb = tracker.memory_bank
+                    mem_evs = getattr(res, "memory_events", None)
+                    proto_snap = mb.get_prototype_bank_snapshot() if (mb is not None and hasattr(mb, "get_prototype_bank_snapshot")) else None
+                    proto_total = sum(v.get("count", 0) for v in proto_snap.values()) if isinstance(proto_snap, dict) else 0
+                    ema_locked_this = sum(1 for e in (mem_evs or []) if e.get("type") == "EMA_LOCKED")
+                    sink.record_frame(
+                        frame_idx,
+                        raw_detections,
+                        stabilized,
+                        {
+                            "state": "live",
+                            "model": detector.model_name,
+                            "source_type": st,
+                            "fps": round(fps_ema, 1),
+                            "locked_id": locked_id,
+                            "frame_w": frame.shape[1],
+                            "frame_h": frame.shape[0],
+                            "record_path": record_path,
+                        },
+                        layer_metrics={
+                            "step_dt_ms": step_dt * 1000.0,
+                            "cam_dx": cam_dx,
+                            "cam_dy": cam_dy,
+                            "pan_mag": float(np.hypot(cam_dx, cam_dy)),
+                            "pan_resp": cam_resp,
+                            "gme_ms": gme_ms,
+                            "inf_ms": inf_ms,
+                            "post_ms": post_ms,
+                            "track_ms": mem_track_ms,
+                            "stab_ms": stab_ms,
+                            "encode_ms": encode_ms,
+                            "mem_active": len(mb.active_tracks) if mb is not None else len(raw_detections),
+                            "mem_lost": len(mb.lost_tracks) if mb is not None else 0,
+                            "proto_total": proto_total,
+                            "ema_locked_this": ema_locked_this,
+                            "reid_total": total_reid,
+                            "fsm_state": fsm_state,
+                            "center_offset": center_offset,
+                            "h264_q": writer.queue_size() if writer is not None else 0,
+                            "recording": writer is not None,
+                        },
+                        layer4_events=mem_evs,
+                        prototype_bank=proto_snap,
+                    )
+
+                self._publish_frame("live", jpeg, {
+                    "people": len(active_ids),
+                    "fps": round(fps_ema, 1),
+                    "inf_ms": round(inf_ms, 2),
+                    "post_ms": round(post_ms, 2),
+                    "reid_count": total_reid,
+                    "model": detector.model_name,
+                    "backend": detector.backend_label,
+                    "frame_w": frame.shape[1],
+                    "frame_h": frame.shape[0],
+                    "locked_id": locked_id,
+                    "fsm_state": fsm_state,
+                    "center_offset": center_offset,
+                    "recording": writer is not None,
+                    "record_path": record_path,
+                    "message": "",
+                })
+
+                # Điều tiết nhẹ tốc độ file mẫu lên tới 60 FPS
+                if not receiver.is_live:
+                    target_dt = 1.0 / min(receiver.fps or 60.0, 60.0)
+                    remain = target_dt - (time.perf_counter() - t0)
+                    if remain > 0:
+                        self._stop_event.wait(min(remain, 0.02))
+
+        except ImportError:
+            logging.exception("Missing dependency in GCSPipelineWorker")
+            self._publish_frame("dependencies", None, {"message": "Thiếu thư viện phụ thuộc (windows-capture/ultralytics)."})
+        except Exception as e:
+            logging.exception("GCSPipelineWorker error")
+            self._publish_frame("error", None, {"message": str(e)})
+        finally:
+            if writer is not None:
+                try:
+                    writer.release()
+                except Exception:
+                    pass
+            with self._lock:
+                sink = self._telemetry_sink
+            if sink is not None:
+                sink.on_session_end(auto_export=(writer is not None))
+            if receiver is not None:
+                try:
+                    receiver.release()
+                except Exception:
+                    pass
+
+    def get_camera_status(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._status)
+
+    def get_latest_frame(self) -> Optional[bytes]:
+        with self._frame_cond:
+            return self._latest_jpeg
+
+    def wait_next_frame(self, last_seq: int, timeout: float = 1.0) -> Tuple[int, Optional[bytes]]:
+        with self._frame_cond:
+            self._frame_cond.wait_for(
+                lambda: self._frame_seq > last_seq or self._stop_event.is_set(),
+                timeout=timeout,
+            )
+            return self._frame_seq, self._latest_jpeg
+
+    # --- Quản lý Kênh Tín hiệu C2 & Click-to-Lock ---
+
+    def connect_drone(self, mode: str = "mock", host: str = "192.168.4.1", port: int = 14555) -> Dict[str, Any]:
+        self.disconnect_drone()
+        with self._lock:
+            mem = self._tracker.memory_bank if self._tracker is not None else None
+        link = DroneLinkFactory.create(mode=mode, host=host, port=port, memory_bank=mem)
+        res = link.connect()
+        with self._lock:
+            self._drone_link = link if res.get("connected") else None
+            self._status["locked_id"] = None
+            self._status["fsm_state"] = link.fsm_state if res.get("connected") else DroneFlightState.SEARCH_ALL_IDS.value
+        res["status"] = link.get_status()
+        return res
+
+    def disconnect_drone(self) -> Dict[str, Any]:
+        with self._lock:
+            link = self._drone_link
+            self._drone_link = None
+            self._status["locked_id"] = None
+            self._status["fsm_state"] = DroneFlightState.SEARCH_ALL_IDS.value
+            self._status["center_offset"] = None
+        if link is not None:
+            link.disconnect()
+        return self.get_drone_status()
+
+    def ping_drone(self) -> Dict[str, Any]:
+        with self._lock:
+            link = self._drone_link
+        if link is None or not link.connected:
+            return {"ok": False, "rtt_ms": None, "message": "Chưa kết nối Drone C2."}
+        ok, rtt = link.ping()
+        return {"ok": ok, "rtt_ms": rtt, "status": link.get_status()}
+
+    def get_drone_status(self) -> Dict[str, Any]:
+        with self._lock:
+            link = self._drone_link
+        if link is None:
+            return {
+                "connected": False,
+                "link_state": "DISCONNECTED",
+                "mode": None,
+                "endpoint": "",
+                "rtt_ms": None,
+                "last_rx_age_sec": None,
+                "tx_count": 0,
+                "rx_count": 0,
+                "fsm_state": DroneFlightState.SEARCH_ALL_IDS.value,
+                "locked_target_id": None,
+                "center_offset": None,
+                "last_action": "MANUAL_PILOT_FLIGHT",
+                "last_ack": None,
+            }
+        return link.get_status()
+
+    def _find_target_at_norm_point(self, norm_x: float, norm_y: float) -> Optional[int]:
+        with self._lock:
+            w, h = self._frame_size
+            dets = list(self._last_detections)
+        if w <= 0 or h <= 0 or not dets:
+            return None
+        px = norm_x * w
+        py = norm_y * h
+
+        # Ưu tiên BBox chứa chính xác điểm click (chọn hộp nhỏ nhất nếu lồng nhau)
+        containing = []
+        for d in dets:
+            x1, y1, x2, y2 = d["bbox"]
+            if x1 <= px <= x2 and y1 <= py <= y2:
+                area = max(1, (x2 - x1) * (y2 - y1))
+                containing.append((area, d["track_id"]))
+        if containing:
+            containing.sort(key=lambda item: item[0])
+            return containing[0][1]
+
+        # Nếu click hơi lệch mép, tìm tâm BBox gần nhất trong bán kính 40px
+        best_id = None
+        best_dist = 40.0
+        for d in dets:
+            x1, y1, x2, y2 = d["bbox"]
+            cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            dist = float(np.hypot(px - cx, py - cy))
+            if dist < best_dist:
+                best_dist = dist
+                best_id = d["track_id"]
+        return best_id
+
+    def lock_target_by_click(
+        self, norm_x: Optional[float] = None, norm_y: Optional[float] = None, target_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        with self._lock:
+            link = self._drone_link
+        if link is None or not link.connected:
+            return {
+                "ok": False,
+                "status": "NOT_CONNECTED",
+                "message": "Chưa kết nối kênh tín hiệu Drone C2. Hãy bấm 'Kết nối Drone' trước khi khóa mục tiêu.",
+            }
+        tid = int(target_id) if target_id is not None else self._find_target_at_norm_point(
+            float(norm_x or 0.0), float(norm_y or 0.0)
+        )
+        if tid is None:
+            return {
+                "ok": False,
+                "status": "NO_TARGET_AT_POINT",
+                "message": "Không có đối tượng nào tại vị trí vừa click.",
+            }
+        ack = link.send_lock_target(tid)
+        with self._lock:
+            if ack.status == "ACK_OK":
+                self._status["locked_id"] = ack.locked_target_id
+                self._status["fsm_state"] = link.fsm_state
+        return {
+            "ok": ack.status == "ACK_OK",
+            "ack": json.loads(ack.to_json()),
+            "drone": link.get_status(),
+        }
+
+    def unlock_target(self, reason: str = "USER_UNLOCK") -> Dict[str, Any]:
+        with self._lock:
+            link = self._drone_link
+        if link is None or not link.connected:
+            return {"ok": True, "message": "Không có mục tiêu đang khóa.", "drone": self.get_drone_status()}
+        ack = link.send_unlock_target(reason=reason)
+        with self._lock:
+            self._status["locked_id"] = None
+            self._status["fsm_state"] = link.fsm_state
+            self._status["center_offset"] = None
+        return {
+            "ok": ack.status == "ACK_OK",
+            "ack": json.loads(ack.to_json()),
+            "drone": link.get_status(),
+        }
+
+    def shutdown(self):
+        self.stop_camera()
+        self.disconnect_drone()
+
+
+def list_sample_videos() -> List[str]:
+    """Liệt kê tự động các video mẫu trong data/ để chạy thử nhanh ngay trên Web App."""
+    if not DATA_DIR.exists():
+        return []
+    return [f"data/{p.name}" for p in sorted(DATA_DIR.glob("*.mp4"))]
+
+
+class GCSRequestHandler(BaseHTTPRequestHandler):
+    """HTTP Request Handler phục vụ Web UI, REST API và luồng MJPEG real-time."""
+
+    def _send_security_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Permissions-Policy", "geolocation=(self)")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' blob: https://tile.openstreetmap.org https://tiles.maps.eox.at; "
+            "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+        )
+
+    def reply(self, code: int, content: bytes = b"", mime: str = "application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(content)))
+        self._send_security_headers()
+        self.end_headers()
+        if content:
+            self.wfile.write(content)
+
+    def reply_json(self, code: int, payload: Dict[str, Any]):
+        self.reply(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _read_json_body(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0 or length > 65536:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _handle_mjpeg_stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self._send_security_headers()
+        self.end_headers()
+        worker: GCSPipelineWorker = self.server.worker
+        last_seq = -1
+        try:
+            while not self.server.shutdown_flag.is_set():
+                seq, jpeg = worker.wait_next_frame(last_seq, timeout=1.0)
+                if jpeg is None:
+                    if worker.get_camera_status()["state"] == "idle":
+                        break
+                    continue
+                if seq == last_seq:
+                    continue
+                last_seq = seq
+                header = (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                )
+                self.wfile.write(header + jpeg + b"\r\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    def do_GET(self):
+        if self.headers.get("Host") != self.server.host:
+            self.reply(403)
+            return
+
+        path = self.path.split("?", 1)[0]
+        worker: GCSPipelineWorker = self.server.worker
+
+        if path == "/api/identity":
+            self.reply_json(200, {"app": "drone-dashboard", "version": "1.2-unified"})
+        elif path == "/api/pulse":
+            self.server.last_client = time.monotonic()
+            self.reply(204)
+        elif path == "/api/models":
+            self.reply_json(200, {"models": list(UAVDetector.list_models().keys()), "default": DEFAULT_MODEL})
+        elif path == "/api/videos":
+            self.reply_json(200, {"videos": list_sample_videos()})
+        elif path == "/api/camera":
+            self.reply_json(200, worker.get_camera_status())
+        elif path == "/api/frame":
+            photo = worker.get_latest_frame()
+            self.reply(200, photo, "image/jpeg") if photo else self.reply(204)
+        elif path == "/api/stream":
+            self._handle_mjpeg_stream()
+        elif path == "/api/drone/status":
+            qs = parse_qs(urlsplit(self.path).query)
+            if "lat" in qs and "lon" in qs:
+                try:
+                    lat_v, lon_v = float(qs["lat"][0]), float(qs["lon"][0])
+                    with worker._lock:
+                        if worker._drone_link is not None:
+                            worker._drone_link.set_home_anchor(lat_v, lon_v)
+                except ValueError:
+                    pass
+            self.reply_json(200, worker.get_drone_status())
+        else:
+            files = {
+                "/": ("index.html", "text/html"),
+                "/index.html": ("index.html", "text/html"),
+                "/dashboard.js": ("dashboard.js", "text/javascript"),
+                "/geometry.js": ("geometry.js", "text/javascript"),
+                "/style.css": ("style.css", "text/css"),
+            }
+            resource = files.get(path)
+            if resource and (WEB_DIR / resource[0]).is_file():
+                name, mime = resource
+                self.reply(200, (WEB_DIR / name).read_bytes(), f"{mime}; charset=utf-8")
+            else:
+                self.reply(404)
+
+    def do_POST(self):
+        body = self._read_json_body()
+        if (
+            self.headers.get("Host") != self.server.host
+            or self.headers.get("Origin") != self.server.url
+        ):
+            self.reply(403)
+            return
+
+        path = self.path.split("?", 1)[0]
+        worker: GCSPipelineWorker = self.server.worker
+
+        if path == "/api/camera/start":
+            status = worker.start_camera(body)
+            self.reply_json(200, status)
+        elif path == "/api/camera/stop":
+            worker.stop_camera()
+            self.reply(204)
+        elif path == "/api/drone/connect":
+            res = worker.connect_drone(
+                mode=str(body.get("mode", "mock")),
+                host=str(body.get("host", "192.168.4.1")),
+                port=int(body.get("port", 14555)),
+            )
+            self.reply_json(200, res)
+        elif path == "/api/drone/disconnect":
+            res = worker.disconnect_drone()
+            self.reply_json(200, res)
+        elif path == "/api/drone/ping":
+            res = worker.ping_drone()
+            self.reply_json(200, res)
+        elif path == "/api/drone/scan":
+            port = int(body.get("port", 14555))
+            timeout_sec = min(3.0, max(0.3, float(body.get("timeout", 1.2))))
+            include_wifi = bool(body.get("include_wifi", True))
+            udp_out: List[Dict[str, Any]] = []
+            wifi_out: Dict[str, Any] = {"supported": False, "current_ssid": "", "networks": [], "message": ""}
+
+            def _run_udp():
+                udp_out.extend(discover_udp_drones(port=port, timeout_sec=timeout_sec))
+
+            def _run_wifi():
+                if include_wifi:
+                    wifi_out.update(scan_wifi_networks())
+
+            t1 = threading.Thread(target=_run_udp, daemon=True)
+            t2 = threading.Thread(target=_run_wifi, daemon=True)
+            t1.start()
+            t2.start()
+            t1.join(timeout=timeout_sec + 1.5)
+            t2.join(timeout=5.0)
+            self.reply_json(200, {
+                "udp_devices": udp_out,
+                "wifi_networks": wifi_out.get("networks", []),
+                "current_ssid": wifi_out.get("current_ssid", ""),
+                "wifi_supported": wifi_out.get("supported", False),
+                "wifi_message": wifi_out.get("message", ""),
+            })
+        elif path == "/api/drone/wifi/connect":
+            res = connect_wifi_ssid(
+                ssid=str(body.get("ssid", "")),
+                password=body.get("password"),
+                auth=body.get("auth"),
+            )
+            self.reply_json(200, res)
+        elif path == "/api/target/click":
+            res = worker.lock_target_by_click(
+                norm_x=body.get("norm_x"),
+                norm_y=body.get("norm_y"),
+                target_id=body.get("target_id"),
+            )
+            self.reply_json(200, res)
+        elif path == "/api/target/unlock":
+            res = worker.unlock_target(reason=str(body.get("reason", "USER_UNLOCK")))
+            self.reply_json(200, res)
+        else:
+            self.reply(404)
+
+    def log_message(self, _format, *_arguments):
+        pass
+
+
+def open_app_window(url: str):
+    """Mở Web GCS chính dưới dạng Desktop App bằng Microsoft Edge --app."""
+    for folder in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")):
+        if folder:
+            edge = Path(folder) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+            if edge.is_file():
+                subprocess.Popen([str(edge), f"--app={url}"])
+                return
+    webbrowser.open(url)
+
+
+def create_dashboard_server(port: int = 8766) -> ThreadingHTTPServer:
+    """Khởi tạo đối tượng ThreadingHTTPServer (hỗ trợ port=0 cho unit test)."""
+    server = ThreadingHTTPServer(("127.0.0.1", port), GCSRequestHandler)
+    actual_port = server.server_address[1]
+    server.host = f"127.0.0.1:{actual_port}"
+    server.url = f"http://{server.host}"
+    server.worker = GCSPipelineWorker()
+    server.last_client = time.monotonic()
+    server.shutdown_flag = threading.Event()
+    return server
+
+
+def _close_when_idle(server: ThreadingHTTPServer, idle_timeout_sec: float = 90.0):
+    while not server.shutdown_flag.is_set() and (time.monotonic() - server.last_client < idle_timeout_sec):
+        server.shutdown_flag.wait(10.0)
+    if not server.shutdown_flag.is_set():
+        server.shutdown_flag.set()
+        server.shutdown()
+
+
+def main():
+    cli = argparse.ArgumentParser(description="UAV Human Tracking — Unified Web GCS Dashboard")
+    cli.add_argument("--port", type=int, default=8766, help="Cổng HTTP cục bộ (mặc định: 8766)")
+    cli.add_argument("--no-browser", action="store_true", help="Không tự mở cửa sổ ứng dụng trình duyệt")
+    cli.add_argument("--no-idle-exit", action="store_true", help="Không tự thoát server khi trình duyệt đóng")
+    args = cli.parse_args()
+
+    RUNTIME_DIR.mkdir(exist_ok=True)
+    (ROOT / DEFAULT_OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=RUNTIME_DIR / "dashboard.log", level=logging.WARNING, encoding="utf-8")
+
+    host = f"127.0.0.1:{args.port}"
+    url = f"http://{host}"
+    try:
+        server = create_dashboard_server(args.port)
+    except OSError:
+        try:
+            with _DIRECT_OPENER.open(url + "/api/identity", timeout=1) as response:
+                if json.load(response).get("app") != "drone-dashboard":
+                    raise RuntimeError(f"Cổng {args.port} đang được ứng dụng khác sử dụng.")
+        except (URLError, ValueError) as error:
+            raise RuntimeError(f"Cổng {args.port} đang được ứng dụng khác sử dụng.") from error
+        if not args.no_browser:
+            open_app_window(url)
+        return
+
+    if not args.no_browser:
+        threading.Timer(0.25, open_app_window, args=(server.url,)).start()
+        if not args.no_idle_exit:
+            threading.Thread(target=_close_when_idle, args=(server,), daemon=True).start()
+
+    print(f"[*] UAV GCS Dashboard đang chạy tại: {server.url}", flush=True)
+    print(f"[*] Thư mục lưu Video:                {ROOT / DEFAULT_OUTPUT_DIR}", flush=True)
+    print("    (Nhấn Ctrl+C để dừng server)", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown_flag.set()
+        server.worker.shutdown()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BBOX Flagging Monitor — Multi-Layer Telemetry (7+5)</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    body.light{--sheet:#f5f7fa;--surface:#ffffff;--control:#eef2f6;--ink:#13202c;--muted:#526577;--line:#cfd9e3}
+    .tel-main{max-width:1920px;margin:auto;padding:12px 18px 18px;display:grid;gap:12px}
+    .pipe-strip{display:grid;grid-template-columns:repeat(7,minmax(130px,1fr));gap:8px;overflow-x:auto}
+    .stage{background:var(--surface);border:1px solid var(--line);border-top:3px solid #2fbf9f;border-radius:8px;padding:.5rem .65rem;display:grid;gap:.16rem;min-width:128px}
+    .stage.s2{border-top-color:#3898d8}.stage.s3{border-top-color:#e69b3a}.stage.s4{border-top-color:#a855f7}
+    .stage.s5{border-top-color:#2fbf9f}.stage.s6{border-top-color:#ef4444}.stage.s7{border-top-color:#64748b}
+    .stage .st-hd{font-size:.69rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;font-weight:700}
+    .stage .st-val{font-size:.94rem;font-family:Consolas,"Segoe UI",monospace;color:var(--ink);font-weight:700}
+    .stage .st-sub{font-size:.71rem;font-family:Consolas,"Segoe UI",monospace;color:var(--muted)}
+    .kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:9px}
+    .kpi{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:.58rem .8rem;display:grid;gap:.16rem}
+    .kpi span{font-size:.71rem;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+    .kpi strong{font-size:1.12rem;font-family:Consolas,"Segoe UI",monospace;color:var(--ink)}
+    .kpi strong.good{color:#2fbf9f}.kpi strong.warn{color:#e69b3a}.kpi strong.bad{color:#ef4444}
+    .chart-card{background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:.75rem .9rem;display:grid;gap:.6rem}
+    .chart-head{display:flex;justify-content:space-between;align-items:center;gap:.6rem;flex-wrap:wrap}
+    .chart-head h2{font-size:.96rem;margin:0}
+    .legend{display:flex;gap:.8rem;flex-wrap:wrap;font-size:.75rem;color:var(--muted);align-items:center}
+    .legend span{display:inline-flex;align-items:center;gap:.3rem}
+    .sw{width:15px;height:3px;display:inline-block;border-radius:2px}
+    .sw.dash{border-top:2px dashed currentColor;height:0;background:none}
+    .plots{display:grid;gap:9px}
+    .plot-box{position:relative;height:clamp(135px,20vh,200px);border:1px solid var(--line);border-radius:7px;overflow:hidden;background:var(--sheet)}
+    .plot-box.sm{height:clamp(125px,17vh,175px)}
+    .plot-box canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+    .lower-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:12px}
+    @media(max-width:1100px){.lower-grid{grid-template-columns:1fr}}
+    .filter-pills{display:flex;gap:5px;flex-wrap:wrap}
+    .pill{padding:.22rem .55rem;font-size:.73rem;border-radius:999px;border:1px solid var(--line);background:var(--control);color:var(--ink);cursor:pointer}
+    .pill.active{background:#16354b;color:#78e1c8;border-color:#2fbf9f}
+    .proto-list{display:flex;flex-wrap:wrap;gap:6px;max-height:92px;overflow-y:auto;padding:4px 0}
+    .proto-card{background:var(--sheet);border:1px solid var(--line);border-radius:6px;padding:.28rem .5rem;font-size:.73rem;font-family:Consolas,"Segoe UI",monospace}
+    .proto-card.lost{opacity:.68;border-style:dashed}
+    .proto-chip{display:inline-block;margin-left:4px;padding:1px 4px;border-radius:4px;background:rgba(47,191,159,.15);color:#2fbf9f}
+    .ev-table-wrap{max-height:255px;overflow-y:auto;border:1px solid var(--line);border-radius:7px;background:var(--sheet)}
+    .ev-table{width:100%;border-collapse:collapse;font-size:.74rem;font-family:Consolas,"Segoe UI",monospace}
+    .ev-table th,.ev-table td{padding:4px 7px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+    .ev-table th{position:sticky;top:0;background:var(--surface);color:var(--muted);font-size:.69rem;text-transform:uppercase}
+    .ev-table td.msg{white-space:normal;word-break:break-word}
+    .badge{display:inline-block;padding:1px 5px;border-radius:4px;font-weight:700;font-size:.68rem}
+    .b-reid{background:rgba(56,152,216,.2);color:#3898d8}
+    .b-remap{background:rgba(239,68,68,.25);color:#ef4444}
+    .b-padd{background:rgba(47,191,159,.22);color:#2fbf9f}
+    .b-pmerge{background:rgba(168,85,247,.22);color:#a855f7}
+    .b-prej{background:rgba(230,155,58,.22);color:#e69b3a}
+    .b-new{background:rgba(148,163,184,.2);color:#94a3b8}
+    .paths-bar{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap;font-size:.75rem;color:var(--muted);font-family:Consolas,"Segoe UI",monospace}
+    #exportStatus{color:var(--teal);font-weight:600}
+  </style>
+  <script defer src="telemetry.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span style="display:inline-grid;place-items:center;width:32px;height:32px;border-radius:8px;background:#16354b;color:#78e1c8;font-size:.95rem">📈</span>
+      <span>BBOX Flagging Monitor — Multi-Layer (7+5)</span>
+      <span class="chip" id="liveBadge">IDLE</span>
+    </div>
+    <div class="top-actions">
+      <select id="windowSize" aria-label="Cửa sổ khung hình">
+        <option value="300">300 frames</option>
+        <option value="600" selected>600 frames</option>
+        <option value="1200">1200 frames</option>
+      </select>
+      <button id="themeBtn" type="button">Nền sáng</button>
+      <button id="exportBtn" class="primary" type="button">Lưu biểu đồ (PNG + JSON)</button>
+      <button id="clearBtn" type="button">Xóa lịch sử</button>
+    </div>
+  </header>
+
+  <main class="tel-main">
+    <!-- CẤP 1: THANH PIPELINE 7 TẦNG LIVE -->
+    <section class="pipe-strip" aria-label="Pipeline 7 tầng">
+      <div class="stage s1"><span class="st-hd">1. Nguồn / Frame</span><span class="st-val" id="l1Val">—</span><span class="st-sub" id="l1Sub">dt · res</span></div>
+      <div class="stage s2"><span class="st-hd">2. Lia Camera (GME)</span><span class="st-val" id="l2Val">—</span><span class="st-sub" id="l2Sub">resp · ms</span></div>
+      <div class="stage s3"><span class="st-hd">3. YOLO26 Detect</span><span class="st-val" id="l3Val">—</span><span class="st-sub" id="l3Sub">inf · post</span></div>
+      <div class="stage s4"><span class="st-hd">4. ByteTrack + Mem</span><span class="st-val" id="l4Val">—</span><span class="st-sub" id="l4Sub">proto · ms</span></div>
+      <div class="stage s5"><span class="st-hd">5. 1€ Stabilizer</span><span class="st-val" id="l5Val">—</span><span class="st-sub" id="l5Sub">hold · spike</span></div>
+      <div class="stage s6"><span class="st-hd">6. C2 FSM</span><span class="st-val" id="l6Val">—</span><span class="st-sub" id="l6Sub">lock · offset</span></div>
+      <div class="stage s7"><span class="st-hd">7. Render & Xuất</span><span class="st-val" id="l7Val">—</span><span class="st-sub" id="l7Sub">enc · H264 q</span></div>
+    </section>
+
+    <section class="kpi-grid">
+      <div class="kpi"><span>Độ phủ Raw / 1€ Stabilized</span><strong id="kCov" class="good">—</strong></div>
+      <div class="kpi"><span>Forward-Fill [HOLD / OCC]</span><strong id="kFf" class="warn">0</strong></div>
+      <div class="kpi"><span>Spike bất thường (◇)</span><strong id="kSpike" class="warn">0</strong></div>
+      <div class="kpi"><span>Giảm rung Jitter RMS</span><strong id="kJitter" class="good">0.0%</strong></div>
+      <div class="kpi"><span>Cảnh báo REMAP / Ping-Pong</span><strong id="kRemap" class="good">0</strong></div>
+      <div class="kpi"><span>FPS / Tổng Frame / IDs</span><strong id="kFps">0.0 · 0f</strong></div>
+    </section>
+
+    <!-- TẦNG 5: BIỂU ĐỒ 3 TẦNG BBOX STABILITY -->
+    <section class="chart-card">
+      <div class="chart-head">
+        <h2 id="chartTitle">Tầng 5 · BBOX Flagging Check — Raw YOLO (nét đứt) vs 1€ Stabilized (nét liền)</h2>
+        <div class="legend" id="legend"></div>
+      </div>
+      <div class="plots">
+        <div class="plot-box"><canvas id="plotX"></canvas></div>
+        <div class="plot-box"><canvas id="plotY"></canvas></div>
+        <div class="plot-box"><canvas id="plotL"></canvas></div>
+      </div>
+    </section>
+
+    <!-- CẤP 2 & 3: TRUY VẾT TẦNG 4 TOÀN PHIÊN + PROTOTYPE BANK + ĐỘ TRỄ & LIA CAMERA -->
+    <section class="lower-grid">
+      <div class="chart-card">
+        <div class="chart-head">
+          <h2 id="l4Title">Tầng 4 · Truy vết Re-ID & Ngân hàng Góc nhìn (Toàn phiên — 0 sự kiện)</h2>
+          <div class="filter-pills" id="evFilters">
+            <button class="pill active" data-f="ALL" type="button">Tất cả</button>
+            <button class="pill" data-f="REID" type="button">Re-ID</button>
+            <button class="pill" data-f="REMAP" type="button">Cảnh báo đổi ID</button>
+            <button class="pill" data-f="PROTO" type="button">Prototype góc nhìn</button>
+          </div>
+        </div>
+        <div class="proto-list" id="protoList">
+          <span style="font-size:.75rem;color:var(--muted)">Chưa có prototype góc nhìn nào được lưu…</span>
+        </div>
+        <div class="ev-table-wrap">
+          <table class="ev-table">
+            <thead>
+              <tr><th>Frame</th><th>Giây</th><th>Loại</th><th>Chi tiết quyết định (raw → ID, sim, dist, anchor_frame)</th></tr>
+            </thead>
+            <tbody id="evBody">
+              <tr><td colspan="4" style="color:var(--muted);text-align:center;padding:12px">Đang chờ sự kiện Tầng 4 từ Memory Bank…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="chart-card">
+        <div class="chart-head">
+          <h2>Cấp 2 · Độ trễ từng tầng (ms) & Biên độ lia camera / Bộ nhớ</h2>
+          <div class="legend">
+            <span><i class="sw" style="background:#e69b3a"></i>YOLO Inf</span>
+            <span><i class="sw" style="background:#a855f7"></i>Track+Mem</span>
+            <span><i class="sw" style="background:#3898d8"></i>Encode</span>
+            <span><i class="sw" style="background:#2fbf9f"></i>|Pan| (px)</span>
+          </div>
+        </div>
+        <div class="plots">
+          <div class="plot-box sm"><canvas id="plotLat"></canvas></div>
+          <div class="plot-box sm"><canvas id="plotPan"></canvas></div>
+        </div>
+        <div class="paths-bar">
+          <span id="pathsInfo">Video: outputs/videos/ · Biểu đồ: outputs/telemetry/</span>
+          <span id="exportStatus" role="status"></span>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

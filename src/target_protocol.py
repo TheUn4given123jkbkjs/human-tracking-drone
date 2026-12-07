@@ -48,6 +48,48 @@ class LockTargetCommand:
 
 
 @dataclass
+class UnlockTargetCommand:
+    """Gói tin chỉ lệnh hủy khóa mục tiêu từ Ground Station gửi tới Drone."""
+    command_id: str
+    timestamp: float
+    reason: str = "USER_UNLOCK"
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self))
+
+    @classmethod
+    def from_json(cls, json_str: str) -> "UnlockTargetCommand":
+        data = json.loads(json_str)
+        return cls(**data)
+
+
+def compute_center_offset(
+    bbox: Optional[Tuple[int, int, int, int]],
+    frame_width: int,
+    frame_height: int
+) -> Optional[Dict[str, float]]:
+    """
+    Tính vector sai lệch tâm mục tiêu so với tâm khung hình (Visual Servoing input):
+    dx, dy chuẩn hóa trong [-1.0, 1.0] (dx > 0: mục tiêu lệch phải; dy > 0: mục tiêu lệch dưới).
+    """
+    if bbox is None or frame_width <= 0 or frame_height <= 0:
+        return None
+    x1, y1, x2, y2 = bbox
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    half_w = frame_width / 2.0
+    half_h = frame_height / 2.0
+    dx = (cx - half_w) / half_w
+    dy = (cy - half_h) / half_h
+    return {
+        "dx": round(float(dx), 4),
+        "dy": round(float(dy), 4),
+        "dx_px": round(float(cx - half_w), 1),
+        "dy_px": round(float(cy - half_h), 1),
+    }
+
+
+@dataclass
 class LockTargetAck:
     """Gói tin phản hồi (ACK) từ Drone (Pi 5) xác nhận đã khóa mục tiêu."""
     command_id: str
@@ -133,6 +175,26 @@ class TargetMissionController:
             )
             print(f"[Pi5 -> GCS] PHẢN HỒI ACK_REJECTED: ID #{cmd.target_id} không tồn tại!")
 
+        return ack.to_json()
+
+    def handle_unlock_command(self, cmd_json: str) -> str:
+        """Nhận lệnh hủy khóa mục tiêu, khôi phục Memory Bank toàn cảnh và trả về ACK."""
+        cmd = UnlockTargetCommand.from_json(cmd_json)
+        prev_id = self.locked_target_id
+        if self.memory_bank is not None:
+            self.memory_bank.unlock_target()
+            self.memory_bank.mode = "all"
+        self.locked_target_id = None
+        self.spin_search_start_time = None
+        self.state = DroneFlightState.SEARCH_ALL_IDS
+        ack = LockTargetAck(
+            command_id=cmd.command_id,
+            status="ACK_OK",
+            locked_target_id=-1,
+            message=f"Đã hủy khóa mục tiêu #{prev_id}. Trở về chế độ quét toàn cảnh." if prev_id else "Đã ở chế độ quét toàn cảnh.",
+            timestamp=time.time(),
+        )
+        print(f"[Pi5 -> GCS] PHẢN HỒI ACK_OK: Hủy khóa mục tiêu (#{prev_id}) thành công.")
         return ack.to_json()
 
     def update_cycle(self, active_track_ids: list, frame_idx: int) -> Dict[str, Any]:

@@ -26,6 +26,7 @@ Ultralytics/
 
 # Output runs & video tạm
 runs/
+outputs/
 *.avi
 *.mp4
 
@@ -41,3 +42,10 @@ ref/
 
 # Thư mục kỹ năng workspace cục bộ (kích hoạt slash commands IDE, không push remote)
 .agents/
+
+# Gói bàn giao bên ngoài, thư mục binary G3_LiveView (.NET DLL/ffmpeg), log runtime & file tạm Office
+Drone_Dashboard_Ban_Giao/
+G3_LiveView/
+runtime/
+~$*
+*.pptx

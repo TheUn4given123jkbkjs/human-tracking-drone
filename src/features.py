@@ -120,21 +120,25 @@ class AppearanceFeatureExtractor:
 
         return np.concatenate([h1, h2, h3])
 
+    def infer_slicing_mode(self, bbox: Tuple[int, int, int, int]) -> str:
+        """Suy luận chế độ cắt không gian ('vertical' hoặc 'radial') theo tỷ lệ h/w của BBox."""
+        if self.slicing_mode in ("radial", "vertical"):
+            return self.slicing_mode
+        x1, y1, x2, y2 = bbox
+        bw = max(1.0, float(x2 - x1))
+        bh = max(1.0, float(y2 - y1))
+        return "vertical" if (bh / bw) >= self.aspect_ratio_thresh else "radial"
+
     def extract(
         self,
         frame: np.ndarray,
-        bbox: Tuple[int, int, int, int]
+        bbox: Tuple[int, int, int, int],
+        mode_override: Optional[str] = None,
     ) -> np.ndarray:
         """
         Trích xuất vector đặc trưng ngoại hình 864-D chuẩn hóa L2 từ bounding box.
-        Tự động nhận diện góc nhìn thông qua tỷ lệ hình học h/w của BBox.
-        
-        Args:
-            frame: Khung hình gốc (BGR).
-            bbox: Tọa độ bounding box (x1, y1, x2, y2).
-            
-        Returns:
-            Vector đặc trưng np.ndarray chuẩn hóa đơn vị (norm = 1.0).
+        Tự động nhận diện góc nhìn thông qua tỷ lệ hình học h/w của BBox,
+        hoặc ép theo `mode_override` ('vertical'|'radial') để so khớp đồng nhất khi bị che nửa thân.
         """
         h_img, w_img = frame.shape[:2]
         x1, y1, x2, y2 = bbox
@@ -164,21 +168,15 @@ class AppearanceFeatureExtractor:
             return np.zeros(self.feature_dim, dtype=np.float32)
 
         hsv_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        aspect_ratio = float(bh) / max(1.0, float(bw))
-
-        # Điều phối chế độ trích xuất thích ứng theo góc nhìn camera
-        if self.slicing_mode == "radial":
-            feature = self._extract_radial_features(hsv_crop)
-        elif self.slicing_mode == "vertical":
-            feature = self._extract_vertical_features(hsv_crop)
+        if mode_override in ("radial", "vertical"):
+            active_mode = mode_override
         else:
-            # Chế độ tự động 'adaptive':
-            # Nếu BBox đứng cao (h/w >= 1.65): Góc nghiêng (Oblique) -> Cắt dải dọc
-            # Nếu BBox gần vuông (h/w < 1.65): Góc dốc (Nadir) -> Cắt vòng tròn đồng tâm
-            if aspect_ratio >= self.aspect_ratio_thresh:
-                feature = self._extract_vertical_features(hsv_crop)
-            else:
-                feature = self._extract_radial_features(hsv_crop)
+            active_mode = self.infer_slicing_mode((x1, y1, x2, y2))
+
+        if active_mode == "radial":
+            feature = self._extract_radial_features(hsv_crop)
+        else:
+            feature = self._extract_vertical_features(hsv_crop)
 
         # Chuẩn hóa L2 norm toàn phần
         total_norm = np.linalg.norm(feature)
@@ -190,12 +188,49 @@ class AppearanceFeatureExtractor:
     @staticmethod
     def cosine_similarity(feat1: np.ndarray, feat2: np.ndarray) -> float:
         """
-        Tính độ tương đồng Cosine giữa 2 vector đặc trưng chuẩn hóa L2.
-        
-        Returns:
-            Độ tương đồng trong khoảng [0.0, 1.0].
+        Tính độ tương đồng Cosine toàn phần giữa 2 vector đặc trưng chuẩn hóa L2.
         """
         if feat1.size == 0 or feat2.size == 0:
             return 0.0
         dot = float(np.dot(feat1, feat2))
         return max(0.0, min(1.0, dot))
+
+    @staticmethod
+    def part_similarity(
+        feat1: np.ndarray,
+        feat2: np.ndarray,
+        zone_dim: int = 288,
+    ) -> Tuple[float, float, Tuple[float, float, float]]:
+        """
+        Tính độ tương đồng theo từng vùng không gian độc lập (Part-Based Re-ID) để chống sụt điểm
+        khi đối tượng bị che khuất 1 phần (che mặt/đầu, che chân sau bàn hoặc bị người khác che ngang).
+
+        Returns:
+            (sim_global, sim_top2, (s1, s2, s3)):
+              - sim_global: Cosine toàn phần (trung bình cả 3 vùng).
+              - sim_top2: Trung bình 2 vùng khớp cao nhất (bỏ qua 1 vùng bị che khuất).
+              - (s1, s2, s3): Điểm Cosine chuẩn hóa từng vùng độc lập.
+        """
+        if feat1.size == 0 or feat2.size == 0 or feat1.size != feat2.size:
+            return 0.0, 0.0, (0.0, 0.0, 0.0)
+
+        sim_global = max(0.0, min(1.0, float(np.dot(feat1, feat2))))
+        zd = zone_dim if (zone_dim * 3 == feat1.size) else (feat1.size // 3)
+        if zd <= 0:
+            return sim_global, sim_global, (sim_global, sim_global, sim_global)
+
+        zone_sims: List[float] = []
+        for k in range(3):
+            a = feat1[k * zd : (k + 1) * zd]
+            b = feat2[k * zd : (k + 1) * zd]
+            na = float(np.linalg.norm(a))
+            nb = float(np.linalg.norm(b))
+            if na > 1e-6 and nb > 1e-6:
+                s = max(0.0, min(1.0, float(np.dot(a, b)) / (na * nb)))
+            else:
+                s = 0.0
+            zone_sims.append(s)
+
+        top2 = sorted(zone_sims, reverse=True)[:2]
+        sim_top2 = 0.5 * (top2[0] + top2[1])
+        return sim_global, sim_top2, (zone_sims[0], zone_sims[1], zone_sims[2])
