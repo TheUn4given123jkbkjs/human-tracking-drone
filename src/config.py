@@ -38,8 +38,8 @@ DEFAULT_LOW_CONF_THRESH = 0.35     # Ngưỡng tin cậy kích hoạt khóa EMA 
 DEFAULT_SIM_THRESH = 0.62          # Ngưỡng Cosine Similarity toàn phần (khi ở xa)
 DEFAULT_PARTIAL_SIM_THRESH = 0.50  # Ngưỡng Part-Based Top-2/3 khi che khuất 1 phần ở gần vị trí cũ
 DEFAULT_MAX_LOST_FRAMES = 60       # Fallback theo frame nếu không cung cấp đồng hồ dt
-DEFAULT_MAX_LOST_SEC = 10.0        # Thời gian lưu vết tối đa theo đồng hồ thực cho track thường (giây)
-DEFAULT_LOCKED_LOST_SEC = 30.0     # Thời gian lưu vết tối đa theo đồng hồ thực cho mục tiêu đang khóa (giây)
+DEFAULT_MAX_LOST_SEC = 20.0        # Thời gian lưu vết tối đa theo đồng hồ thực cho track thường (giây)
+DEFAULT_LOCKED_LOST_SEC = 45.0     # Thời gian lưu vết tối đa theo đồng hồ thực cho mục tiêu đang khóa (giây)
 
 # Ngân hàng Prototype Đa Góc Nhìn (Diversity-Gated Add-Merge-Evict, WP22-WP23)
 DEFAULT_MAX_PROTOTYPES = 10        # Số góc nhìn đại diện tối đa (K) cho mỗi track
@@ -48,3 +48,26 @@ DEFAULT_PROTO_MIN_THRESH = 0.45    # < 0.45: ngoại lai đột ngột -> Chặn
 DEFAULT_PROTO_CLEAN_CONF = 0.40    # Clean-Only Gate: chỉ cập nhật prototype khi conf >= 0.40 & không chồng lấn
 DEFAULT_PROTO_INTER_MARGIN = 0.05  # Inter-Track Margin Gate: giống chính mình hơn track active khác >= 0.05
 DEFAULT_PROTO_CONSIST_SIM = 0.72   # 2-Frame Consistency Gate: góc nhìn mới phải ổn định 2 frame liên tiếp
+
+# Tái Thiết Kế 5 Tầng Re-ID & Memory Bank (WP35-WP39)
+DEFAULT_REID_BACKEND = "hybrid"    # 'hybrid' (OSNet-x0.25 + FG-CIELAB) | 'osnet' | 'hsv_legacy'
+DEFAULT_REID_WEIGHTS = str(PROJECT_ROOT / "models" / "reid" / "osnet_x0_25_msmt17.pth")
+DEFAULT_REID_TINY_BOX_PX = 24      # Box UAV siêu nhỏ (< 24px) tăng trọng số nhánh màu tiền cảnh CIELAB
+DEFAULT_REID_UPDATE_INTERVAL = 5   # Tần suất trích xuất active track khi dùng Deep Re-ID (amortized < 2 ms/f)
+
+# Ngưỡng hiệu chuẩn thực nghiệm (Pre-ReLU BNNeck OSNet-x0.25 / 608-D Hybrid, đo trên 215029: FAR<=5% tại 0.59, FAR<=1% tại 0.68)
+DEFAULT_DEEP_SIM_THRESH = 0.58
+DEFAULT_DEEP_PARTIAL_SIM_THRESH = 0.52
+DEFAULT_DEEP_PROTO_DUP_THRESH = 0.80
+DEFAULT_DEEP_PROTO_MIN_THRESH = 0.38
+DEFAULT_DEEP_PROTO_CONSIST_SIM = 0.65
+
+# Quality Gate, Active<->Dormant<->Lost Hysteresis, Tentative Confirmation & Ambiguity Margin
+DEFAULT_BORDER_MARGIN_PX = 10      # Vùng biên tối thiểu (px) cho hộp UAV nhỏ
+DEFAULT_BORDER_MARGIN_RATIO = 0.045  # Vùng biên tỷ lệ (4.5% chiều rộng) cho người cận/trung cảnh để tránh dải cắt cửa
+DEFAULT_MIN_QUALITY_SCORE = 0.45   # Điểm chất lượng tối thiểu cho phép nạp/gộp Prototype
+DEFAULT_DORMANT_GRACE_SEC = 0.35   # Giữ track chớp mất dấu <= 0.35s trong vùng đệm Dormant
+DEFAULT_BORDER_EXIT_NO_PROX_SEC = 1.5  # Track rời mép > 1.5s: tắt thưởng khoảng cách & partial threshold
+DEFAULT_TENTATIVE_MIN_CLEAN = 3    # Số frame sạch (không cắt viền) tích lũy trước khi chốt Re-ID dài hạn
+DEFAULT_TENTATIVE_MAX_FRAMES = 8   # Trần chờ tối đa (frame) cho tracklet tentative
+DEFAULT_AMBIGUITY_MARGIN = 0.05    # Biên chênh lệch tối thiểu (best - second_best) khi nhiều lost cạnh tranh

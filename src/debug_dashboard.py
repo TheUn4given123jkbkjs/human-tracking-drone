@@ -311,11 +311,11 @@ class BBoxTelemetryStore:
                     evs_slice = list(self._session_events)
             else:
                 if ef == "REID":
-                    match_fn = lambda e: e.get("type") in ("REID_OK", "REMAP_CHANGE", "NEW_ID")
+                    match_fn = lambda e: e.get("type") in ("REID_OK", "REMAP_CHANGE", "NEW_ID", "TENTATIVE_WAIT", "REID_AMBIGUOUS")
                 elif ef == "REMAP":
-                    match_fn = lambda e: e.get("type") in ("REMAP_CHANGE", "ID_PINGPONG", "REID_REJECT")
+                    match_fn = lambda e: e.get("type") in ("REMAP_CHANGE", "ID_PINGPONG", "REID_REJECT", "REID_AMBIGUOUS")
                 elif ef == "PROTO":
-                    match_fn = lambda e: str(e.get("type", "")).startswith("PROTO_")
+                    match_fn = lambda e: str(e.get("type", "")).startswith("PROTO_") or e.get("type") == "BORDER_CLIP_SKIP"
                 else:
                     match_fn = lambda e: e.get("type") == ef
                 if ev_lim > 0:

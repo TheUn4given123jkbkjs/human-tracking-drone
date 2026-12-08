@@ -297,11 +297,11 @@ function renderLayer4Forensics(snap) {
     return;
   }
   const badgeFor = t => {
-    if (t === 'REMAP_CHANGE' || t === 'ID_PINGPONG') return 'b-remap';
+    if (t === 'REMAP_CHANGE' || t === 'ID_PINGPONG' || t === 'REID_AMBIGUOUS') return 'b-remap';
     if (t === 'REID_OK') return 'b-reid';
     if (t === 'PROTO_ADD') return 'b-padd';
-    if (t === 'PROTO_MERGE') return 'b-pmerge';
-    if (t === 'PROTO_REJECT' || t === 'EMA_LOCKED') return 'b-prej';
+    if (t === 'PROTO_MERGE' || t === 'TENTATIVE_WAIT') return 'b-pmerge';
+    if (t === 'PROTO_REJECT' || t === 'EMA_LOCKED' || t === 'BORDER_CLIP_SKIP') return 'b-prej';
     return 'b-new';
   };
   const rows = [];

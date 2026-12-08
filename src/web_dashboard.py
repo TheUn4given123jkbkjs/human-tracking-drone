@@ -435,6 +435,7 @@ class GCSPipelineWorker:
                 detector=detector,
                 tracker_type=cfg.get("tracker", DEFAULT_TRACKER),
                 use_memory=bool(cfg.get("use_memory", True)),
+                reid_backend=str(cfg.get("reid_backend", "hybrid")),
             )
             visualizer = TrackingVisualizer(show_trail=False)
             motion_est = GlobalMotionEstimator()
@@ -588,6 +589,8 @@ class GCSPipelineWorker:
                     link = self._drone_link
                     locked_id = link.locked_target_id if (link is not None and link.connected) else None
 
+                promoted_pairs = getattr(res, "promoted_track_ids", None) or []
+                retired_ids = [int(old_id) for old_id, _ in promoted_pairs]
                 t_stb0 = time.perf_counter()
                 stabilized = stabilizer.update(
                     frame_idx=frame_idx,
@@ -597,6 +600,7 @@ class GCSPipelineWorker:
                     is_keyframe=True,
                     camera_shift=(cam_dx, cam_dy),
                     locked_id=locked_id,
+                    retired_ids=retired_ids,
                 )
                 stab_ms = (time.perf_counter() - t_stb0) * 1000.0
 
@@ -709,9 +713,11 @@ class GCSPipelineWorker:
                             "inf_ms": inf_ms,
                             "post_ms": post_ms,
                             "track_ms": mem_track_ms,
+                            "reid_ms": float(getattr(mb, "last_reid_ms", 0.0)) if mb is not None else 0.0,
                             "stab_ms": stab_ms,
                             "encode_ms": encode_ms,
                             "mem_active": len(mb.active_tracks) if mb is not None else len(raw_detections),
+                            "mem_dormant": len(getattr(mb, "dormant_tracks", {})) if mb is not None else 0,
                             "mem_lost": len(mb.lost_tracks) if mb is not None else 0,
                             "proto_total": proto_total,
                             "ema_locked_this": ema_locked_this,

@@ -474,6 +474,7 @@ class BBoxStabilizer:
         is_keyframe: bool = True,
         camera_shift: Tuple[float, float] = (0.0, 0.0),
         locked_id: Optional[int] = None,
+        retired_ids: Optional[List[int]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Cập nhật danh sách bbox tại `frame_idx`.
@@ -500,6 +501,10 @@ class BBoxStabilizer:
         """
         step_dt = float(dt) if (dt is not None and dt > 0) else (1.0 / self.fps)
         cam_dx, cam_dy = float(camera_shift[0]), float(camera_shift[1])
+        # Giải phóng ngay các ID tạm đã được Tentative Re-ID hợp nhất về ID gốc để không sinh bóng [HOLD]
+        if retired_ids:
+            for rid in retired_ids:
+                self._tracks.pop(int(rid), None)
         seen_ids = set()
         outputs: List[Dict[str, Any]] = []
 

@@ -1190,13 +1190,14 @@ def test_wp32_wp33_nms_free_end2end_memory_integrity_and_botsort_gmc():
     f_red = np.full((360, 640, 3), 210, dtype=np.uint8)
     f_red[80:280, 120:220] = (20, 30, 230)    # Người B hoàn toàn khác màu (đỏ)
 
-    bank = AppearanceMemoryBank(max_lost_sec=10.0)
+    bank = AppearanceMemoryBank(max_lost_sec=10.0, similarity_thresh=0.95, partial_sim_thresh=0.95)
     o1 = bank.process_frame(f_blue, 1, [{"raw_id": 7, "bbox": (120, 80, 220, 280), "conf": 0.9}], dt=0.04)
     assert o1[0]["track_id"] == 1
-    bank.process_frame(f_blue, 2, [], dt=0.04)  # #1 sang lost_tracks
+    bank.process_frame(f_blue, 2, [], dt=0.5)  # Quá dormant_grace_sec (0.35s) -> #1 sang lost_tracks
+    bank.process_frame(f_blue, 3, [], dt=0.5)
     assert 1 in bank.lost_tracks and 1 not in bank.active_tracks
     # Cùng raw_id=7 quay lại nhưng khác hẳn màu (trượt Re-ID) -> PHẢI cấp #2 mới, giữ nguyên #1 ở lost_tracks!
-    o3 = bank.process_frame(f_red, 3, [{"raw_id": 7, "bbox": (120, 80, 220, 280), "conf": 0.9}], dt=0.04)
+    o3 = bank.process_frame(f_red, 4, [{"raw_id": 7, "bbox": (120, 80, 220, 280), "conf": 0.9}], dt=0.04)
     assert o3[0]["track_id"] == 2, f"Trượt Re-ID nhưng bị ghi đè lại #1 (dual-dict corruption): {o3}"
     assert set(bank.active_tracks.keys()).isdisjoint(set(bank.lost_tracks.keys())), "Phát hiện ID tồn tại ở cả active lẫn lost!"
     assert bank.get_summary()["unique_canonical_ids"] == 2

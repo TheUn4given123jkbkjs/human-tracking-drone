@@ -150,14 +150,21 @@ def parse_args():
     parser.add_argument(
         "--feat-interval",
         type=int,
-        default=3,
-        help="Tần suất làm mới đặc trưng định kỳ cho các track ổn định (mỗi N frame, mặc định: 3)"
+        default=None,
+        help="Tần suất làm mới đặc trưng định kỳ (None = tự hiệu chuẩn: 5 cho Deep/Hybrid, 3 cho HSV Legacy)"
     )
     parser.add_argument(
         "--sim-thresh",
         type=float,
-        default=0.60,
-        help="Ngưỡng Cosine Similarity để Re-ID mục tiêu trong Memory Bank"
+        default=None,
+        help="Ngưỡng Cosine Similarity để Re-ID (None = tự hiệu chuẩn theo reid-backend)"
+    )
+    parser.add_argument(
+        "--reid-backend",
+        type=str,
+        default="hybrid",
+        choices=["hybrid", "osnet", "hsv_legacy"],
+        help="Backend trích xuất đặc trưng Re-ID (hybrid: OSNet-x0.25 + FG-CIELAB | osnet | hsv_legacy)"
     )
     parser.add_argument(
         "--max-lost-frames",
@@ -224,7 +231,8 @@ def main():
         similarity_thresh=args.sim_thresh,
         max_lost_frames=args.max_lost_frames,
         adaptive_extraction=args.adaptive_memory,
-        feature_update_interval=args.feat_interval
+        feature_update_interval=args.feat_interval,
+        reid_backend=args.reid_backend,
     )
 
     # 3. Khởi tạo TrackingVisualizer (Vẽ BBox, Trajectory trail, HUD Telemetry)

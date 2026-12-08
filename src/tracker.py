@@ -9,10 +9,8 @@ import torch
 
 from src.config import (
     TRACKER_REGISTRY,
+    DEFAULT_REID_BACKEND,
     DEFAULT_ADAPTIVE_EXTRACTION,
-    DEFAULT_FEATURE_UPDATE_INTERVAL,
-    DEFAULT_SIM_THRESH,
-    DEFAULT_PARTIAL_SIM_THRESH,
     DEFAULT_MAX_LOST_FRAMES,
     DEFAULT_MAX_LOST_SEC,
     DEFAULT_LOCKED_LOST_SEC,
@@ -32,15 +30,16 @@ class UAVTracker:
         detector: UAVDetector,
         tracker_type: str = "bytetrack",
         use_memory: bool = True,
-        similarity_thresh: float = DEFAULT_SIM_THRESH,
-        partial_sim_thresh: float = DEFAULT_PARTIAL_SIM_THRESH,
+        similarity_thresh: Optional[float] = None,
+        partial_sim_thresh: Optional[float] = None,
         max_lost_frames: int = DEFAULT_MAX_LOST_FRAMES,
         max_lost_sec: Optional[float] = DEFAULT_MAX_LOST_SEC,
         locked_lost_sec: Optional[float] = DEFAULT_LOCKED_LOST_SEC,
         max_spatial_distance: float = 450.0,
         memory_mode: str = "all",
         adaptive_extraction: bool = DEFAULT_ADAPTIVE_EXTRACTION,
-        feature_update_interval: int = DEFAULT_FEATURE_UPDATE_INTERVAL
+        feature_update_interval: Optional[int] = None,
+        reid_backend: str = DEFAULT_REID_BACKEND,
     ):
         self.detector = detector
         self.tracker_type = tracker_type.lower()
@@ -49,6 +48,7 @@ class UAVTracker:
         
         self.tracker_cfg = TRACKER_REGISTRY[self.tracker_type]
         self.use_memory = use_memory
+        self.reid_backend = reid_backend
         self.frame_idx = 0
         self.baseline_id_map: Dict[int, int] = {}
         self.next_baseline_id: int = 1
@@ -64,9 +64,13 @@ class UAVTracker:
                 max_spatial_distance=max_spatial_distance,
                 mode=memory_mode,
                 adaptive_extraction=adaptive_extraction,
-                feature_update_interval=feature_update_interval
+                feature_update_interval=feature_update_interval,
+                reid_backend=reid_backend,
             )
-            print(f"[*] [UAVTracker] Khởi tạo thuật toán: {self.tracker_type.upper()} ({self.tracker_cfg}) + [APPEARANCE MEMORY BANK ON]")
+            print(
+                f"[*] [UAVTracker] Khởi tạo thuật toán: {self.tracker_type.upper()} "
+                f"({self.tracker_cfg}) + [MEMORY ON: {self.memory_bank.extractor.backend_info}]"
+            )
         else:
             self.memory_bank = None
             print(f"[*] [UAVTracker] Khởi tạo thuật toán: {self.tracker_type.upper()} ({self.tracker_cfg}) [MEMORY OFF]")
@@ -115,6 +119,7 @@ class UAVTracker:
             res.memory_processed = processed
             res.reacquired_this_frame = [p for p in processed if p.get("reacquired", False)]
             res.memory_events = list(getattr(self.memory_bank, "last_frame_events", []))
+            res.promoted_track_ids = list(getattr(self.memory_bank, "last_promoted_ids", []))
         else:
             # Chế độ Baseline: Ánh xạ tuần tự các ID từ 1 cho từng video
             if res.boxes is not None and res.boxes.id is not None and len(res.boxes.id) > 0:
@@ -136,6 +141,7 @@ class UAVTracker:
             res.memory_processed = []
             res.reacquired_this_frame = []
             res.memory_events = []
+            res.promoted_track_ids = []
 
         return res
 
