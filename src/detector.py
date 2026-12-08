@@ -13,7 +13,15 @@ import torch
 # Đảm bảo cache cục bộ cho Ultralytics
 os.environ["YOLO_CONFIG_DIR"] = os.path.abspath("./Ultralytics")
 from ultralytics import YOLO
-from src.config import MODELS_DIR, DEFAULT_MODEL, DEFAULT_CONF, DEFAULT_IOU, DEFAULT_IMGSZ, DEFAULT_DEVICE
+from src.config import (
+    MODELS_DIR,
+    DEFAULT_MODEL,
+    DEFAULT_CONF,
+    DEFAULT_IOU,
+    DEFAULT_IMGSZ,
+    DEFAULT_DEVICE,
+    DEFAULT_END2END,
+)
 
 PERSON_CLASS_NAMES = {"person", "pedestrian", "people", "human", "người", "nguoi"}
 
@@ -32,12 +40,14 @@ class UAVDetector:
         iou_thresh: float = DEFAULT_IOU,
         imgsz: int = DEFAULT_IMGSZ,
         device: str = DEFAULT_DEVICE,
-        use_fp16: bool = False
+        use_fp16: bool = False,
+        end2end: bool = DEFAULT_END2END,
     ):
         self.model_name, self.model_path = self._resolve_model(model_path)
         self.conf_thresh = conf_thresh
         self.iou_thresh = iou_thresh
         self.imgsz = imgsz
+        self.end2end = bool(end2end)
         # Tự động fallback về CPU nếu máy không có CUDA
         if str(device).lower() != "cpu" and not torch.cuda.is_available():
             print("[!] [UAVDetector] Không phát hiện GPU CUDA khả dụng -> Tự động chuyển sang CPU FP32.")
@@ -123,9 +133,16 @@ class UAVDetector:
         )
 
     def _load_model(self) -> YOLO:
-        """Nạp trọng số mô hình YOLO26."""
-        print(f"[*] [UAVDetector] Nạp trọng số: {self.model_path}")
+        """Nạp trọng số mô hình YOLO26 và áp cờ Native NMS-Free (`one2one` vs `one2many`) trước khi tạo predictor."""
+        mode_tag = "Native NMS-Free (one2one)" if self.end2end else "Legacy NMS (one2many)"
+        print(f"[*] [UAVDetector] Nạp trọng số: {self.model_path} [{mode_tag}]")
         model = YOLO(self.model_path)
+        inner = getattr(model, "model", None)
+        layers = getattr(inner, "model", None) if inner is not None else None
+        head = layers[-1] if layers is not None and len(layers) > 0 else None
+        if head is not None and hasattr(head, "one2one_cv2"):
+            head._end2end = bool(self.end2end)
+            inner.end2end = bool(self.end2end)
         return model
 
     @property

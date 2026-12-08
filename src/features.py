@@ -1,7 +1,8 @@
 """
-Module trích xuất đặc trưng ngoại hình (Appearance Feature Extractor) cho UAV Human Tracking.
-NÂNG CẤP TỔNG QUÁT: Tích hợp cơ chế Phân rã Đường tròn/Elip Đồng tâm (Concentric Radial Slicing)
-kết hợp Bộ điều phối Thích ứng theo Tỷ lệ Khung hình (Aspect-Ratio Aware Adaptive Slicing).
+Module trích xuất đặc trưng ngoại hình 864-D Part-Based 3D HSV Color Histogram (12×6×4 × 3 vùng)
+cho UAV Human Tracking thời gian thực trên CPU (~0.08 ms/frame).
+Tích hợp cơ chế Phân rã Đường tròn/Elip Đồng tâm (Concentric Radial Slicing) kết hợp Bộ điều phối
+Thích ứng theo Tỷ lệ Khung hình (Aspect-Ratio Aware Adaptive Slicing).
 
 Bao phủ 100% các dải góc nhìn camera của UAV:
 1. Góc nghiêng (Oblique 15° - 50°, h/w >= 1.65):
@@ -10,7 +11,7 @@ Bao phủ 100% các dải góc nhìn camera của UAV:
    - Phân rã 3 vành elip đồng tâm (Concentric Rings):
      • Vành 1 - Tâm lõi (r <= 0.40 R): Đỉnh đầu, tóc, mũ.
      • Vành 2 - Vòng giữa (0.40 R < r <= 0.75 R): Vai áo, lưng, ngực, balo.
-     • Vành 3 - Vành ngoài (0.75 R < r <= 1.10 R): Cánh tay, hông, chân.
+     • Vành 3 - Vành ngoài (0.75 R < r <= 1.15 R): Cánh tay, hông, chân.
    - BẤT BIẾN HOÀN TOÀN VỚI HƯỚNG XOAY NGƯỜI (Rotation-Invariant) dưới góc nhìn thẳng đứng!
 """
 

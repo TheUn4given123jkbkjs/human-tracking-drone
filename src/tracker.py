@@ -122,6 +122,9 @@ class UAVTracker:
                 clean_ids = []
                 for rid in raw_ids:
                     if rid not in self.baseline_id_map:
+                        if len(self.baseline_id_map) >= 4096:
+                            oldest = next(iter(self.baseline_id_map))
+                            self.baseline_id_map.pop(oldest, None)
                         self.baseline_id_map[rid] = self.next_baseline_id
                         self.next_baseline_id += 1
                     clean_ids.append(self.baseline_id_map[rid])
@@ -137,13 +140,25 @@ class UAVTracker:
         return res
 
     def reset(self):
-        """Khởi động lại trạng thái tracker cho video mới (bắt đầu ID từ 1)."""
+        """Khởi động lại toàn bộ trạng thái tracker (bao gồm predictor.trackers nội bộ Ultralytics) cho video mới."""
         self.frame_idx = 0
         self.baseline_id_map.clear()
         self.next_baseline_id = 1
         try:
             from ultralytics.trackers.basetrack import BaseTrack
             BaseTrack._count = 0
+        except Exception:
+            pass
+        # Dọn sạch trạng thái Kalman / lost_stracks / BoT-SORT GMC để cô lập tuyệt đối giữa các video
+        try:
+            pred = getattr(self.detector.model, "predictor", None)
+            if pred is not None and hasattr(pred, "trackers"):
+                for tr in list(getattr(pred, "trackers", []) or []):
+                    if hasattr(tr, "reset"):
+                        tr.reset()
+                delattr(pred, "trackers")
+                if hasattr(pred, "vid_path"):
+                    pred.vid_path = [None]
         except Exception:
             pass
         if self.memory_bank is not None:

@@ -126,7 +126,7 @@ class TargetMissionController:
 
         self.state: DroneFlightState = DroneFlightState.SEARCH_ALL_IDS
         self.locked_target_id: Optional[int] = None
-        self.last_seen_target_time: float = time.time()
+        self.last_seen_target_time: float = time.monotonic()
         self.spin_search_start_time: Optional[float] = None
 
         print(f"[*] [TargetMissionController] Khởi tạo FSM: Trạng thái ban đầu = {self.state.value}")
@@ -150,7 +150,7 @@ class TargetMissionController:
             self.state = DroneFlightState.TARGET_LOCKED
             # Chuyển memory bank sang tập trung tối đa vào locked target
             self.memory_bank.mode = "locked_only"
-            self.last_seen_target_time = time.time()
+            self.last_seen_target_time = time.monotonic()
 
             # Lấy bbox hiện tại của target
             target_mem = self.memory_bank.active_tracks.get(cmd.target_id) or self.memory_bank.lost_tracks.get(cmd.target_id)
@@ -206,7 +206,7 @@ class TargetMissionController:
         Returns:
             Dict chứa trạng thái hiện tại, hành động điều khiển UAV (yaw command, hover command).
         """
-        now = time.time()
+        now = time.monotonic()
         action = {"action": "NONE", "state": self.state.value, "yaw_rate": 0.0}
 
         # Nếu chưa khóa mục tiêu, duy trì chế độ tự do

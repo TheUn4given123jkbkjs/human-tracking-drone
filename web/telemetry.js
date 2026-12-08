@@ -368,16 +368,50 @@ function renderAll(snap) {
   renderLayer4Forensics(snap);
 }
 
-async function pollTelemetry() {
-  if (location.protocol === 'file:') return;
+let telemetryInFlight = false;
+let telemetryErrCount = 0;
+let lastRenderKey = '';
+
+async function pollTelemetry(forceRedraw = false) {
+  if (location.protocol === 'file:' || telemetryInFlight) return;
+  telemetryInFlight = true;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2500);
   try {
     const lim = $('windowSize').value || '600';
-    const r = await fetch('/api/telemetry?limit=' + lim + '&event_limit=150&event_filter=' + encodeURIComponent(activeEventFilter));
+    const r = await fetch(
+      '/api/telemetry?limit=' + lim + '&event_limit=150&event_filter=' + encodeURIComponent(activeEventFilter),
+      {signal: ctrl.signal}
+    );
     if (r.ok) {
       const snap = await r.json();
-      renderAll(snap);
+      telemetryErrCount = 0;
+      const key = [
+        snap.total_frames,
+        snap.state,
+        snap.session_event_total,
+        activeEventFilter,
+        lim,
+        isLight ? 'L' : 'D',
+        snap.locked_id ?? ''
+      ].join('|');
+      if (forceRedraw || key !== lastRenderKey) {
+        lastRenderKey = key;
+        renderAll(snap);
+      }
+    } else {
+      throw new Error('http_' + r.status);
     }
-  } catch {}
+  } catch {
+    telemetryErrCount += 1;
+    if (telemetryErrCount >= 3 && $('liveBadge')) {
+      $('liveBadge').textContent = 'DISCONNECTED';
+      $('liveBadge').className = 'badge err';
+    }
+  } finally {
+    clearTimeout(timer);
+    telemetryInFlight = false;
+  }
 }
 
 $('evFilters').addEventListener('click', e => {
@@ -385,13 +419,14 @@ $('evFilters').addEventListener('click', e => {
   if (!btn) return;
   activeEventFilter = btn.dataset.f || 'ALL';
   $('evFilters').querySelectorAll('.pill').forEach(p => p.classList.toggle('active', p === btn));
-  pollTelemetry();
+  pollTelemetry(true);
 });
 
 $('themeBtn').onclick = () => {
   isLight = !isLight;
   document.body.classList.toggle('light', isLight);
   $('themeBtn').textContent = isLight ? 'Nền tối' : 'Nền sáng';
+  lastRenderKey = '';
   if (lastSnap) renderAll(lastSnap);
 };
 
@@ -399,7 +434,8 @@ $('clearBtn').onclick = async () => {
   try {
     await fetch('/api/telemetry/clear', {method: 'POST'});
     $('exportStatus').textContent = 'Đã xóa lịch sử biểu đồ & sự kiện.';
-    pollTelemetry();
+    lastRenderKey = '';
+    pollTelemetry(true);
   } catch {}
 };
 

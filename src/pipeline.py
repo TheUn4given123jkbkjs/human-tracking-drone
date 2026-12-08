@@ -48,7 +48,12 @@ class H264VideoWriter:
 
         try:
             import av
-            self.container = av.open(output_path, mode="w")
+            # Bật Fragmented MP4 để video vẫn đọc được theo từng keyframe ngay cả khi mất điện/crash đột ngột
+            self.container = av.open(
+                output_path,
+                mode="w",
+                options={"movflags": "frag_keyframe+empty_moov+default_base_moof"},
+            )
             stream_rate = int(round(fps)) if fps > 0 else 30
             self.stream = self.container.add_stream("libx264", rate=stream_rate)
             self.stream.width = self.width
@@ -64,15 +69,20 @@ class H264VideoWriter:
                 "tune": "zerolatency",
                 "crf": str(crf)
             }
-        except Exception as e:
+        except Exception:
             # Fallback an toàn sang OpenCV mp4v nếu môi trường thiếu PyAV
             self.codec_used = "mp4v (OpenCV fallback)"
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            self._fallback_cv = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+            self._fallback_cv = cv2.VideoWriter(output_path, fourcc, fps, (self.width, self.height))
 
     def write(self, frame: np.ndarray, timestamp_sec: Optional[float] = None):
         if self._fallback_cv is not None:
+            if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                frame = cv2.resize(frame, (self.width, self.height))
             self._fallback_cv.write(frame)
+            return
+
+        if self.stream is None or self.container is None:
             return
 
         import av

@@ -25,16 +25,22 @@ import numpy as np
 
 class GlobalMotionEstimator:
     """
-    Ước lượng nhanh dịch chuyển toàn khung hình (Camera Pan / Ego-motion) bằng Phase Correlation
-    trên ảnh xám thu nhỏ (160x90, ~0.15 ms/frame trên CPU).
-    Trả về (dx, dy, response) theo hệ tọa độ pixel khung hình gốc:
+    Ước lượng chuyển động nền toàn khung hình (Camera Pan / Ego-motion) chuẩn BoT-SORT
+    bằng Sparse Lucas-Kanade Optical Flow + RANSAC Partial Affine (`cv2.estimateAffinePartial2D`)
+    có che mặt nạ loại trừ vùng người di động (`fg_boxes`) để kháng Foreground Hijacking ở cự ly gần 1.5–2m.
+    Trả về (dx, dy, quality) theo hệ tọa độ pixel khung hình gốc:
     nếu cảnh vật dịch sang phải +dx pixel (camera lia sang trái), hàm trả về (+dx, dy).
     """
 
-    def __init__(self, work_size: Tuple[int, int] = (160, 90), min_response: float = 0.15):
+    def __init__(
+        self,
+        work_size: Tuple[int, int] = (320, 180),
+        min_response: float = 0.25,
+        max_corners: int = 120,
+    ):
         self.work_w, self.work_h = int(work_size[0]), int(work_size[1])
         self.min_response = float(min_response)
-        self._hann = cv2.createHanningWindow((self.work_w, self.work_h), cv2.CV_32F)
+        self.max_corners = int(max_corners)
         self._prev_gray: Optional[np.ndarray] = None
         self._prev_shape: Optional[Tuple[int, int]] = None
 
@@ -42,34 +48,115 @@ class GlobalMotionEstimator:
         self._prev_gray = None
         self._prev_shape = None
 
-    def estimate(self, frame: np.ndarray) -> Tuple[float, float, float]:
+    def _build_bg_mask(
+        self,
+        fw: int,
+        fh: int,
+        fg_boxes: Optional[List[Tuple[float, float, float, float]]],
+    ) -> Optional[np.ndarray]:
+        if not fg_boxes:
+            return None
+        mask = np.full((self.work_h, self.work_w), 255, dtype=np.uint8)
+        sx = self.work_w / float(fw)
+        sy = self.work_h / float(fh)
+        for box in fg_boxes:
+            x1, y1, x2, y2 = box
+            bw = max(1.0, x2 - x1)
+            bh = max(1.0, y2 - y1)
+            mx = 0.10 * bw
+            my = 0.10 * bh
+            ix1 = max(0, int(math.floor((x1 - mx) * sx)))
+            iy1 = max(0, int(math.floor((y1 - my) * sy)))
+            ix2 = min(self.work_w, int(math.ceil((x2 + mx) * sx)))
+            iy2 = min(self.work_h, int(math.ceil((y2 + my) * sy)))
+            if ix2 > ix1 and iy2 > iy1:
+                mask[iy1:iy2, ix1:ix2] = 0
+        # Chỉ áp mask khi vẫn còn ít nhất 15% diện tích nền để tìm góc đặc trưng
+        if int(np.count_nonzero(mask)) < int(0.15 * self.work_w * self.work_h):
+            return None
+        return mask
+
+    def estimate(
+        self,
+        frame: np.ndarray,
+        fg_boxes: Optional[List[Tuple[float, float, float, float]]] = None,
+    ) -> Tuple[float, float, float]:
         if frame is None or frame.ndim < 2 or frame.shape[0] < 32 or frame.shape[1] < 32:
             return 0.0, 0.0, 0.0
         fh, fw = frame.shape[:2]
-        # Lấy kênh Green bước nhảy 2 + INTER_LINEAR (~0.25 ms thay vì ~2.3 ms trên 1474x764 BGR)
-        src_gray = frame[::2, ::2, 1] if frame.ndim == 3 else frame[::2, ::2]
-        small = cv2.resize(src_gray, (self.work_w, self.work_h), interpolation=cv2.INTER_LINEAR)
-        cur = small.astype(np.float32)
+        src_gray = frame[:, :, 1] if frame.ndim == 3 else frame
+        cur = cv2.resize(src_gray, (self.work_w, self.work_h), interpolation=cv2.INTER_AREA)
 
         if self._prev_gray is None or self._prev_shape != (fh, fw):
             self._prev_gray = cur
             self._prev_shape = (fh, fw)
             return 0.0, 0.0, 1.0
 
-        (dx_s, dy_s), resp = cv2.phaseCorrelate(self._prev_gray, cur, self._hann)
+        prev = self._prev_gray
+        bg_mask = self._build_bg_mask(fw, fh, fg_boxes)
+        pts0 = cv2.goodFeaturesToTrack(
+            prev,
+            maxCorners=self.max_corners,
+            qualityLevel=0.02,
+            minDistance=10,
+            mask=bg_mask,
+            blockSize=5,
+        )
         self._prev_gray = cur
         self._prev_shape = (fh, fw)
 
-        resp_f = float(resp)
-        if not math.isfinite(dx_s) or not math.isfinite(dy_s) or resp_f < self.min_response:
-            return 0.0, 0.0, resp_f
-        # Chặn giá trị ngoại lai bất hợp lý (> 40% chiều rộng/cao trong 1 frame)
+        if pts0 is None or len(pts0) < 6:
+            return 0.0, 0.0, 0.0
+
+        pts1, status, _ = cv2.calcOpticalFlowPyrLK(
+            prev,
+            cur,
+            pts0,
+            None,
+            winSize=(15, 15),
+            maxLevel=2,
+            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 0.03),
+        )
+        if pts1 is None or status is None:
+            return 0.0, 0.0, 0.0
+
+        st_flat = status.reshape(-1) == 1
+        p0 = pts0.reshape(-1, 2)[st_flat]
+        p1 = pts1.reshape(-1, 2)[st_flat]
+        if len(p0) < 6:
+            return 0.0, 0.0, 0.0
+
+        M, inliers = cv2.estimateAffinePartial2D(
+            p0,
+            p1,
+            method=cv2.RANSAC,
+            ransacReprojThreshold=2.5,
+            maxIters=500,
+            confidence=0.99,
+        )
+        if M is None or inliers is None:
+            return 0.0, 0.0, 0.0
+
+        n_inliers = int(inliers.sum())
+        quality = float(n_inliers) / float(len(p0))
+        if n_inliers < 4 or quality < self.min_response:
+            return 0.0, 0.0, quality
+
+        # Tính dịch chuyển tương đương tại tâm khung hình (xử lý cả tịnh tiến + xoay/zoom nhẹ)
+        cx_s, cy_s = self.work_w * 0.5, self.work_h * 0.5
+        new_cx = float(M[0, 0] * cx_s + M[0, 1] * cy_s + M[0, 2])
+        new_cy = float(M[1, 0] * cx_s + M[1, 1] * cy_s + M[1, 2])
+        dx_s = new_cx - cx_s
+        dy_s = new_cy - cy_s
+
+        if not math.isfinite(dx_s) or not math.isfinite(dy_s):
+            return 0.0, 0.0, 0.0
         if abs(dx_s) > self.work_w * 0.40 or abs(dy_s) > self.work_h * 0.40:
-            return 0.0, 0.0, resp_f
+            return 0.0, 0.0, quality
 
         dx = float(dx_s) * (fw / float(self.work_w))
         dy = float(dy_s) * (fh / float(self.work_h))
-        return dx, dy, resp_f
+        return dx, dy, quality
 
 
 class OneEuroFilter1D:
@@ -139,6 +226,7 @@ class _TrackFilterState:
     spike_streak: int = 0
     vel_cx: float = 0.0
     vel_cy: float = 0.0
+    independent_hits: int = 0
 
 
 def xyxy_to_cxcywh(bbox: Tuple[float, float, float, float]) -> Tuple[float, float, float, float]:
@@ -181,6 +269,18 @@ def compute_iou(a: Tuple[float, float, float, float], b: Tuple[float, float, flo
     return inter / max(1e-6, area_a + area_b - inter)
 
 
+def compute_iomin(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> float:
+    """Tỷ lệ diện tích giao trên diện tích hộp nhỏ hơn (phát hiện hộp lồng nhau / trùng đối tượng)."""
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / min(area_a, area_b)
+
+
 class BBoxStabilizer:
     """
     Bộ ổn định hóa đa mục tiêu (Multi-Track BBox Stabilizer) dành cho chuỗi Planning UAV:
@@ -211,6 +311,11 @@ class BBoxStabilizer:
         pan_cancel_step_rel: float = 0.045,
         pan_cancel_cum_rel: float = 0.12,
         locked_pan_cancel_cum_rel: float = 0.25,
+        suppress_nested: bool = True,
+        nested_iomin_thresh: float = 0.82,
+        nested_dup_iou: float = 0.70,
+        nested_part_area_ratio: float = 0.65,
+        nested_min_independent_hits: int = 5,
     ):
         self.fps = max(1.0, float(fps))
         self.min_cutoff = float(min_cutoff)
@@ -256,13 +361,109 @@ class BBoxStabilizer:
         self.pan_cancel_step_rel = max(0.0, float(pan_cancel_step_rel))
         self.pan_cancel_cum_rel = max(0.0, float(pan_cancel_cum_rel))
         self.locked_pan_cancel_cum_rel = max(0.0, float(locked_pan_cancel_cum_rel))
+        self.suppress_nested = bool(suppress_nested)
+        self.nested_iomin_thresh = float(nested_iomin_thresh)
+        self.nested_dup_iou = float(nested_dup_iou)
+        self.nested_part_area_ratio = float(nested_part_area_ratio)
+        self.nested_min_independent_hits = max(1, int(nested_min_independent_hits))
 
         self._tracks: Dict[int, _TrackFilterState] = {}
         self._last_frame_idx: int = 0
+        self.last_nested_suppressed: int = 0
+        self.total_nested_suppressed: int = 0
 
     def reset(self):
         self._tracks.clear()
         self._last_frame_idx = 0
+        self.last_nested_suppressed = 0
+        self.total_nested_suppressed = 0
+
+    def _filter_nested_detections(
+        self,
+        dedup_dets: Dict[int, Dict[str, Any]],
+        locked_id: Optional[int] = None,
+    ) -> Tuple[Dict[int, Dict[str, Any]], set]:
+        """
+        Bộ xử lý lồng hộp nhận thức quỹ đạo (Track-Aware Nested-Box Suppression) tại Tầng 5:
+        - Khác biệt hoàn toàn với Detector NMS (chỉ lọc IoU mù): giữ nguyên 100% YOLO26 Native NMS-Free
+          ở Tầng 3, dùng lịch sử độ độc lập (`independent_hits`) + hình học chứa lồng (`IoMin`) +
+          bảo vệ `locked_id` để:
+            1) Loại hộp bán thân/đầu sinh ra lồng bên trong hộp toàn thân (`IoMin >= 0.82`).
+            2) Loại hộp trùng lặp gần như đè khít (`IoU >= 0.70`) trên cùng 1 người.
+            3) Bảo vệ 2 người thật (người nhỏ đã đi độc lập >= 5 frame rồi mới đi qua trước người lớn).
+        Trả về `(filtered_dets, contained_ids)` để chỉ tăng `independent_hits` cho track không bị lồng.
+        """
+        self.last_nested_suppressed = 0
+        if not self.suppress_nested or len(dedup_dets) <= 1:
+            return dedup_dets, set()
+
+        tids = list(dedup_dets.keys())
+        boxes = {tid: tuple(float(v) for v in dedup_dets[tid]["bbox"]) for tid in tids}
+        areas = {tid: max(1.0, (boxes[tid][2] - boxes[tid][0]) * (boxes[tid][3] - boxes[tid][1])) for tid in tids}
+        confs = {tid: float(dedup_dets[tid].get("conf", 0.0)) for tid in tids}
+        indeps = {tid: (self._tracks[tid].independent_hits if tid in self._tracks else 0) for tid in tids}
+
+        suppressed = set()
+        contained_ids = set()
+
+        for i in range(len(tids)):
+            ti = tids[i]
+            if ti in suppressed:
+                continue
+            for j in range(i + 1, len(tids)):
+                tj = tids[j]
+                if tj in suppressed or ti in suppressed:
+                    continue
+                bi, bj = boxes[ti], boxes[tj]
+                iou = compute_iou(bi, bj)
+                iomin = compute_iomin(bi, bj)
+                if iomin < self.nested_iomin_thresh and iou < self.nested_dup_iou:
+                    continue
+
+                # Nhánh 1: Hai hộp gần như trùng khít nhau (duplicate cùng 1 người)
+                if iou >= self.nested_dup_iou:
+                    key_i = (1 if (locked_id is not None and ti == locked_id) else 0, indeps[ti], confs[ti], areas[ti])
+                    key_j = (1 if (locked_id is not None and tj == locked_id) else 0, indeps[tj], confs[tj], areas[tj])
+                    loser = tj if key_i >= key_j else ti
+                    if locked_id is None or loser != locked_id:
+                        suppressed.add(loser)
+                    continue
+
+                # Nhánh 2: Hộp nhỏ lồng sâu bên trong hộp lớn (IoMin >= 0.82)
+                if areas[ti] <= areas[tj]:
+                    small, big = ti, tj
+                else:
+                    small, big = tj, ti
+                contained_ids.add(small)
+
+                if locked_id is not None and small == locked_id:
+                    continue
+
+                b_small, b_big = boxes[small], boxes[big]
+                w_small = max(1.0, b_small[2] - b_small[0])
+                w_big = max(1.0, b_big[2] - b_big[0])
+                h_big = max(1.0, b_big[3] - b_big[1])
+                cx_small = 0.5 * (b_small[0] + b_small[2])
+                cx_big = 0.5 * (b_big[0] + b_big[2])
+                # Hộp bán thân của CÙNG 1 người luôn có bề rộng >= 45% bề rộng vai người đó và tâm ngang gần nhau;
+                # người thật ngồi/đứng xa phía sau vai (vd w_small/w_big = 0.25) phải được bảo vệ!
+                is_same_person_span = (w_small >= 0.45 * w_big) and (abs(cx_small - cx_big) <= 0.30 * w_big)
+                is_upper_part = (
+                    is_same_person_span
+                    and areas[small] <= self.nested_part_area_ratio * areas[big]
+                    and confs[small] <= confs[big] + 0.10
+                    and b_small[3] <= b_big[3] - 0.08 * h_big
+                )
+                is_born_inside = is_same_person_span and (indeps[small] < self.nested_min_independent_hits)
+                if is_born_inside or is_upper_part:
+                    suppressed.add(small)
+
+        if suppressed:
+            self.last_nested_suppressed = len(suppressed)
+            self.total_nested_suppressed += len(suppressed)
+            filtered = {tid: det for tid, det in dedup_dets.items() if tid not in suppressed}
+            return filtered, contained_ids - suppressed
+        return dedup_dets, contained_ids
 
     def update(
         self,
@@ -323,6 +524,8 @@ class BBoxStabilizer:
                     elif float(det.get("conf", 0.0)) > float(dedup_dets[tid].get("conf", 0.0)):
                         dedup_dets[tid] = det
 
+            dedup_dets, contained_ids = self._filter_nested_detections(dedup_dets, locked_id=locked_id)
+
             for det in dedup_dets.values():
                 tid = int(det["track_id"])
                 raw_bbox = tuple(float(v) for v in det["bbox"])
@@ -345,6 +548,7 @@ class BBoxStabilizer:
                     self._tracks[tid] = _TrackFilterState(
                         cx_f=cx_f, cy_f=cy_f, w_f=w_f, h_f=h_f,
                         last_bbox=smooth_bbox, last_conf=conf, last_seen_frame=frame_idx,
+                        independent_hits=0 if tid in contained_ids else 1,
                     )
                 else:
                     prev_cx, prev_cy, prev_w, prev_h = xyxy_to_cxcywh(st.last_bbox)
@@ -385,9 +589,8 @@ class BBoxStabilizer:
                             st.spike_streak = 0
                     else:
                         st.spike_streak = 0
-                        # Chỉ dịch trạng thái 1€ Filter khi camera lia rõ rệt (> 12 px/frame),
-                        # tránh bơm nhiễu lượng tử hóa nhỏ của Phase Correlation vào bộ lọc mượt.
-                        if math.hypot(cam_dx, cam_dy) > 12.0:
+                        # Vùng chết mượt 1.5 px đồng nhất giữa active và HOLD (bỏ nhảy bậc gián đoạn 12px cũ)
+                        if math.hypot(cam_dx, cam_dy) > 1.5:
                             st.cx_f.shift(cam_dx)
                             st.cy_f.shift(cam_dy)
 
@@ -407,6 +610,8 @@ class BBoxStabilizer:
                     st.hold_elapsed_sec = 0.0
                     st.hold_pan_cum_px = 0.0
                     st.occluded_hold = False
+                    if tid not in contained_ids:
+                        st.independent_hits += 1
 
                 item = dict(det)
                 item.update({
@@ -434,21 +639,37 @@ class BBoxStabilizer:
             st.hold_elapsed_sec += step_dt
             st.hold_pan_cum_px += pan_step_px
 
-            # Kích hoạt Occlusion-Aware Hold (~0.45s) CHỈ KHI có người khác đang chồng lấn/đi sượt ngang qua
-            if not st.occluded_hold and active_det_boxes:
+            is_locked = (locked_id is not None and tid == int(locked_id))
+
+            # Kiểm tra tương tác với các hộp thật đang active trong khung:
+            # 1) Nếu hộp thật mới phủ đè gần như hoàn toàn lên hộp [HOLD] (IoU > 0.55 hoặc IoMin > 0.80)
+            #    => đối tượng đã có ID/hộp thật mới -> HỦY [HOLD] ngay lập tức chống chồng bóng ma!
+            # 2) Chỉ kích hoạt OCC-HOLD (0.45s) khi 2 người đi che sượt ngang (0.05 <= IoU <= 0.45 & IoMin < 0.75).
+            if active_det_boxes:
                 hcx, hcy, hw, hh = xyxy_to_cxcywh(st.last_bbox)
                 hL = math.sqrt(max(1.0, hw * hh))
+                covered_by_active = False
+                glancing_occ = False
                 for ab in active_det_boxes:
-                    if compute_iou(st.last_bbox, ab) >= 0.05:
-                        st.occluded_hold = True
+                    iou_ab = compute_iou(st.last_bbox, ab)
+                    iomin_ab = compute_iomin(st.last_bbox, ab)
+                    if (not is_locked) and (iou_ab > 0.55 or iomin_ab > 0.80):
+                        covered_by_active = True
                         break
-                    acx, acy, aw, ah = xyxy_to_cxcywh(ab)
-                    aL = math.sqrt(max(1.0, aw * ah))
-                    if math.hypot(hcx - acx, hcy - acy) < 0.75 * 0.5 * (hL + aL):
-                        st.occluded_hold = True
-                        break
+                    if (0.05 <= iou_ab <= 0.45) and (iomin_ab < 0.75):
+                        glancing_occ = True
+                    elif iou_ab <= 0.45 and iomin_ab < 0.75:
+                        acx, acy, aw, ah = xyxy_to_cxcywh(ab)
+                        aL = math.sqrt(max(1.0, aw * ah))
+                        d_ab = math.hypot(hcx - acx, hcy - acy)
+                        if (0.35 * 0.5 * (hL + aL)) <= d_ab < (0.75 * 0.5 * (hL + aL)):
+                            glancing_occ = True
+                if covered_by_active:
+                    expired_ids.append(tid)
+                    continue
+                if glancing_occ:
+                    st.occluded_hold = True
 
-            is_locked = (locked_id is not None and tid == int(locked_id))
             if is_locked and self.locked_hold_sec is not None:
                 budget_sec = self.locked_hold_sec
             elif st.occluded_hold and self.occluded_hold_sec is not None:

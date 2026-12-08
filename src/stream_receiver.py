@@ -20,6 +20,9 @@ from typing import Tuple, Optional, Dict, Any, Type
 import numpy as np
 import cv2
 
+_FFMPEG_ENV_LOCK = threading.Lock()
+_WIN32_USER32_CACHE: Optional[Tuple[Any, Any, Any]] = None
+
 
 class BaseStreamReceiver(ABC):
     """Interface chung cho mọi nguồn video."""
@@ -146,17 +149,18 @@ class RTSPStreamReceiver(BaseStreamReceiver):
     def _open_capture(self, transport_override: Optional[str] = None) -> Optional[cv2.VideoCapture]:
         """Tạo đối tượng VideoCapture tối ưu độ trễ thấp FFMPEG (ưu tiên TCP chống vỡ hình UDP)."""
         proto = (transport_override or self.transport).lower()
-        old_opts = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
-        try:
-            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
-                f"rtsp_transport;{proto}|fflags;nobuffer|flags;low_delay|max_delay;500000|stimeout;3000000"
-            )
-            cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
-        finally:
-            if old_opts is not None:
-                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = old_opts
-            else:
-                os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+        with _FFMPEG_ENV_LOCK:
+            old_opts = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+            try:
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+                    f"rtsp_transport;{proto}|fflags;nobuffer|flags;low_delay|max_delay;500000|stimeout;3000000"
+                )
+                cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+            finally:
+                if old_opts is not None:
+                    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = old_opts
+                else:
+                    os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
         return cap if (cap is not None and cap.isOpened()) else None
 
     def open(self) -> bool:
@@ -194,10 +198,15 @@ class RTSPStreamReceiver(BaseStreamReceiver):
                 pass
             self.cap = None
 
+        if not self._running:
+            return False
         new_cap = self._open_capture()
         if new_cap is not None:
+            if not self._running:
+                new_cap.release()
+                return False
             ok, frame = new_cap.read()
-            if ok and frame is not None:
+            if ok and frame is not None and self._running:
                 self.cap = new_cap
                 self.is_connected = True
                 with self._cond:
@@ -211,32 +220,44 @@ class RTSPStreamReceiver(BaseStreamReceiver):
 
     def _worker(self):
         consecutive_fails = 0
-        while self._running:
-            if self.cap is None:
-                self.is_connected = False
-                time.sleep(1.0)
+        try:
+            while self._running:
+                if self.cap is None:
+                    self.is_connected = False
+                    for _ in range(10):
+                        if not self._running:
+                            return
+                        time.sleep(0.1)
+                    self._reconnect()
+                    continue
+
+                ok, frame = self.cap.read()
                 if not self._running:
                     break
-                self._reconnect()
-                continue
+                if not ok:
+                    consecutive_fails += 1
+                    if consecutive_fails >= 25:
+                        self.is_connected = False
+                        self._reconnect()
+                        consecutive_fails = 0
+                    else:
+                        time.sleep(0.01)
+                    continue
 
-            ok, frame = self.cap.read()
-            if not ok:
-                consecutive_fails += 1
-                if consecutive_fails >= 25:
-                    self.is_connected = False
-                    self._reconnect()
-                    consecutive_fails = 0
-                else:
-                    time.sleep(0.01)
-                continue
-
-            consecutive_fails = 0
-            self.is_connected = True
-            with self._cond:
-                self._latest = frame
-                self._seq += 1
-                self._cond.notify()
+                consecutive_fails = 0
+                self.is_connected = True
+                with self._cond:
+                    self._latest = frame
+                    self._seq += 1
+                    self._cond.notify()
+        finally:
+            # Nguyên tắc đơn luồng sở hữu cv2.VideoCapture: chỉ release() trong _worker để tránh segfault C++
+            if self.cap is not None:
+                try:
+                    self.cap.release()
+                except Exception:
+                    pass
+                self.cap = None
 
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
         """
@@ -262,10 +283,15 @@ class RTSPStreamReceiver(BaseStreamReceiver):
         self.is_connected = False
         with self._cond:
             self._cond.notify_all()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-        if self.cap is not None:
-            self.cap.release()
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=4.0)
+        if (t is None or not t.is_alive()) and self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
             self.cap = None
 
 
@@ -314,9 +340,12 @@ _G3_TITLES = ("goggle 3 liveview", "goggles 3 liveview")
 
 
 def _get_win32_user32():
-    """Tải hàm Win32 user32 an toàn trên Windows (trả về None trên OS khác)."""
+    """Tải và cache hàm Win32 user32 an toàn trên Windows (trả về None trên OS khác)."""
+    global _WIN32_USER32_CACHE
     if os.name != "nt":
         return None
+    if _WIN32_USER32_CACHE is not None:
+        return _WIN32_USER32_CACHE
     import ctypes as ct
     from ctypes import wintypes
 
@@ -329,7 +358,8 @@ def _get_win32_user32():
     for fn in (user32.IsWindowVisible, user32.IsWindow, user32.IsIconic):
         fn.argtypes = [wintypes.HWND]
         fn.restype = wintypes.BOOL
-    return user32, enum_proc, ct
+    _WIN32_USER32_CACHE = (user32, enum_proc, ct)
+    return _WIN32_USER32_CACHE
 
 
 def is_window_minimized(hwnd: int) -> bool:
@@ -383,10 +413,13 @@ class _WindowsCaptureAdapter:
         @self._capture.event
         def on_frame_arrived(frame, _control):
             nonlocal next_frame
-            now = time.monotonic()
-            if now >= next_frame:
-                self.latest = (now, frame.frame_buffer.copy())
-                next_frame = now + min_interval_sec
+            try:
+                now = time.monotonic()
+                if now >= next_frame:
+                    self.latest = (now, frame.frame_buffer.copy())
+                    next_frame = now + min_interval_sec
+            except Exception:
+                pass
 
         @self._capture.event
         def on_closed():
@@ -398,8 +431,12 @@ class _WindowsCaptureAdapter:
         return self.closed.is_set() or self._control.is_finished()
 
     def close(self):
-        if not self._control.is_finished():
-            self._control.stop()
+        try:
+            if not self._control.is_finished():
+                self._control.stop()
+            self.closed.wait(timeout=0.5)
+        except Exception:
+            pass
 
 
 @StreamReceiverFactory.register("g3")
@@ -449,6 +486,34 @@ class G3WindowStreamReceiver(BaseStreamReceiver):
         self._adapter: Any = None
         self._running: bool = False
         self._last_captured_ts: float = 0.0
+        self.reattach_interval_sec: float = max(0.05, float(kwargs.get("reattach_interval_sec", 1.0)))
+        self._next_reattach_ts: float = 0.0
+
+    def _close_adapter(self):
+        if self._adapter is not None:
+            try:
+                self._adapter.close()
+            except Exception:
+                pass
+            self._adapter = None
+
+    def _try_reattach(self) -> bool:
+        now = time.monotonic()
+        if now < self._next_reattach_ts:
+            return False
+        self._next_reattach_ts = now + self.reattach_interval_sec
+        new_hwnd = self._find_window()
+        if new_hwnd is None:
+            return False
+        if self._is_minimized(new_hwnd):
+            self.hwnd = new_hwnd
+            self.status = "minimized"
+            return False
+        self._close_adapter()
+        if self._start_capture_for_hwnd(new_hwnd):
+            self.status = "waiting"
+            return True
+        return False
 
     def _start_capture_for_hwnd(self, hwnd: int) -> bool:
         try:
@@ -513,11 +578,18 @@ class G3WindowStreamReceiver(BaseStreamReceiver):
         return True
 
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
-        if not self._running or self._adapter is None:
+        if not self._running:
             return False, None
 
+        if self._adapter is None:
+            if not self._try_reattach():
+                return False, None
+
         if self.hwnd is None or not self._is_open(self.hwnd):
+            self._close_adapter()
+            self.hwnd = None
             self.status = "missing"
+            self._next_reattach_ts = time.monotonic() + self.reattach_interval_sec
             return False, None
 
         if self._is_minimized(self.hwnd):
@@ -526,7 +598,9 @@ class G3WindowStreamReceiver(BaseStreamReceiver):
             return False, None
 
         if self._adapter.ended():
+            self._close_adapter()
             self.status = "closed"
+            self._next_reattach_ts = time.monotonic() + self.reattach_interval_sec
             return False, None
 
         # Chờ chủ động trong cửa sổ ngắn (read_wait_sec ~60ms) để nhận frame mới ngay khi đến,

@@ -5,7 +5,8 @@ Tuân thủ nguyên tắc Dynamic Discovery (quét động mô hình từ thư m
 
 from pathlib import Path
 
-# Thư mục lưu trữ mô hình và kết quả (tách riêng Video và Biểu đồ Telemetry trong outputs/)
+# Thư mục gốc dự án, mô hình và kết quả (tách riêng Video và Biểu đồ Telemetry trong outputs/)
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = Path("models")
 OUTPUTS_ROOT = Path("outputs")
 DEFAULT_OUTPUT_DIR = OUTPUTS_ROOT / "videos"
@@ -14,9 +15,10 @@ DEFAULT_TELEMETRY_DIR = OUTPUTS_ROOT / "telemetry"
 # Mô hình mặc định (YOLO26n Nano - Tối ưu thời gian thực >= 30-60 FPS)
 DEFAULT_MODEL = "yolo26n_merged"
 
-# Cấu hình Tracker có sẵn
+# Cấu hình Tracker có sẵn (ưu tiên cấu hình UAV cục bộ đồng bộ DEFAULT_CONF=0.20)
+_BYTETRACK_UAV_CFG = PROJECT_ROOT / "configs" / "bytetrack_uav.yaml"
 TRACKER_REGISTRY = {
-    "bytetrack": "bytetrack.yaml",
+    "bytetrack": str(_BYTETRACK_UAV_CFG) if _BYTETRACK_UAV_CFG.is_file() else "bytetrack.yaml",
     "botsort": "botsort.yaml"
 }
 DEFAULT_TRACKER = "bytetrack"
@@ -26,6 +28,7 @@ DEFAULT_CONF = 0.20
 DEFAULT_IOU = 0.50
 DEFAULT_IMGSZ = 640
 DEFAULT_DEVICE = "0"
+DEFAULT_END2END = True  # Bật thật nhánh one2one Native NMS-Free của YOLO26 (0 lần gọi torchvision.ops.nms)
 
 # Cấu hình Tối ưu hóa Bộ nhớ Ngoại hình (Adaptive Event-Triggered Appearance Memory)
 DEFAULT_ADAPTIVE_EXTRACTION = True

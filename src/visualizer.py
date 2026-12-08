@@ -3,6 +3,7 @@ Module trực quan hóa kết quả bám vết (Bounding box, Trajectory trail, 
 Hỗ trợ hiển thị nhãn mục tiêu khóa [TARGET LOCK] và mục tiêu tái nhận diện [RE-ID].
 """
 
+from collections import deque
 from typing import Dict, List, Tuple, Any, Optional
 import cv2
 import numpy as np
@@ -13,10 +14,11 @@ class TrackingVisualizer:
     Lớp trực quan hóa chuyên dụng cho bám vết đối tượng người từ UAV.
     """
 
-    def __init__(self, max_trail_len: int = 35, show_trail: bool = False):
+    def __init__(self, max_trail_len: int = 35, show_trail: bool = False, max_tracked_histories: int = 256):
         self.max_trail_len = max_trail_len
         self.show_trail = show_trail
-        self.track_history: Dict[int, List[Tuple[int, int]]] = {}
+        self.max_tracked_histories = max(16, int(max_tracked_histories))
+        self.track_history: Dict[int, deque] = {}
 
     def reset(self):
         """Xóa lịch sử vệt quỹ đạo cho video mới."""
@@ -42,11 +44,14 @@ class TrackingVisualizer:
         reacquired_total: int = 0,
         locked_id: Optional[int] = None
     ) -> np.ndarray:
-        """Vẽ bảng đo lường Telemetry HUD nhỏ gọn, thanh thoát góc trên bên trái."""
+        """Vẽ bảng đo lường Telemetry HUD nhỏ gọn, thanh thoát góc trên bên trái (chỉ trộn đúng vùng ROI)."""
         hud_w, hud_h = 220, 84
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (10, 10), (10 + hud_w, 10 + hud_h), (20, 20, 20), -1)
-        cv2.addWeighted(overlay, 0.70, frame, 0.30, 0, frame)
+        fh, fw = frame.shape[:2]
+        x2, y2 = min(fw, 10 + hud_w), min(fh, 10 + hud_h)
+        if x2 > 10 and y2 > 10:
+            roi = frame[10:y2, 10:x2]
+            overlay = np.full_like(roi, 20)
+            cv2.addWeighted(overlay, 0.70, roi, 0.30, 0, roi)
         cv2.rectangle(frame, (10, 10), (10 + hud_w, 10 + hud_h), (0, 180, 220), 1)
 
         # Dòng 1: Mô hình & Thuật toán
@@ -83,9 +88,15 @@ class TrackingVisualizer:
             hold_ratio = max(0.0, min(1.0, float(det.get("hold_ratio", 0.0))))
             cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
 
-            self.track_history.setdefault(track_id, []).append((cx, cy))
-            if len(self.track_history[track_id]) > self.max_trail_len:
-                self.track_history[track_id].pop(0)
+            if self.show_trail:
+                hist = self.track_history.get(track_id)
+                if hist is None:
+                    if len(self.track_history) >= self.max_tracked_histories:
+                        oldest_id = next(iter(self.track_history))
+                        self.track_history.pop(oldest_id, None)
+                    hist = deque(maxlen=self.max_trail_len)
+                    self.track_history[track_id] = hist
+                hist.append((cx, cy))
 
             is_locked = (locked_id is not None and track_id == locked_id)
             is_reid = (track_id in reacquired_set)

@@ -728,18 +728,18 @@ def test_memory_time_based_part_reid_and_occlusion_hold():
         1,
         [
             {"track_id": 10, "bbox": (100.0, 200.0, 200.0, 400.0), "conf": 0.9},  # Vùng trống
-            {"track_id": 20, "bbox": (500.0, 200.0, 600.0, 400.0), "conf": 0.9},  # Bị #30 cắt ngang
-            {"track_id": 30, "bbox": (520.0, 200.0, 620.0, 400.0), "conf": 0.9},  # Người đi ngang
+            {"track_id": 20, "bbox": (500.0, 200.0, 600.0, 400.0), "conf": 0.9},  # Bị #30 cắt ngang (lướt qua, IoU=0.29)
+            {"track_id": 30, "bbox": (555.0, 200.0, 655.0, 400.0), "conf": 0.9},  # Người đi ngang
         ],
         dt=dt_real,
         frame_shape=(540, 960),
     )
     empty_held, occ_held = 0, 0
     for f in range(2, 22):
-        # Chỉ còn #30 hiện diện (che khuất #20), còn #10 mất ở vùng trống
+        # Chỉ còn #30 hiện diện (che khuất một phần #20 ở rìa), còn #10 mất ở vùng trống
         out_h = stab.update(
             f,
-            [{"track_id": 30, "bbox": (520.0, 200.0, 620.0, 400.0), "conf": 0.9}],
+            [{"track_id": 30, "bbox": (555.0, 200.0, 655.0, 400.0), "conf": 0.9}],
             dt=dt_real,
             frame_shape=(540, 960),
         )
@@ -831,6 +831,466 @@ def test_multi_prototype_bank_and_anti_pingpong():
     print("  --> PASS: test_multi_prototype_bank_and_anti_pingpong")
 
 
+def test_wp25_to_wp27_unique_cid_hold_suppression_and_async_jpeg():
+    """Kiểm chứng WP25-WP27: Chặn trùng canonical_id/frame, Edge EMA_LOCKED, hủy ghost HOLD & Async HD JPEG."""
+    import cv2
+    from src.bbox_stabilizer import BBoxStabilizer, compute_iomin
+    from src.debug_dashboard import BBoxTelemetryStore
+    from src.web_dashboard import _AsyncJpegEncoder
+
+    # 1. WP25a: Hai raw_id cùng trỏ về 1 canonical_id trong cùng 1 frame KHÔNG được phát trùng #ID
+    frame = np.full((540, 960, 3), 210, dtype=np.uint8)
+    frame[100:400, 150:250] = (40, 120, 200)
+    frame[110:410, 205:305] = (200, 60, 40)
+    bank = AppearanceMemoryBank(max_lost_sec=10.0)
+    out1 = bank.process_frame(frame, 1, [{"raw_id": 10, "bbox": (150, 100, 250, 400), "conf": 0.9}], dt=0.04)
+    assert [r["track_id"] for r in out1] == [1]
+
+    # Giả lập raw_id=11 cũng từng ánh xạ về cid=1 và cùng xuất hiện với raw_id=10 ở frame 2
+    bank.id_remap_table[11] = 1
+    out2 = bank.process_frame(
+        frame,
+        2,
+        [
+            {"raw_id": 10, "bbox": (152, 100, 252, 400), "conf": 0.9},
+            {"raw_id": 11, "bbox": (205, 110, 305, 410), "conf": 0.85},
+        ],
+        dt=0.04,
+    )
+    assert len(out2) == 2, "Phải giữ nguyên 100% hộp YOLO26 (không xóa box)!"
+    cids = [r["track_id"] for r in out2]
+    assert len(set(cids)) == 2, f"Phát hiện trùng canonical_id trong cùng 1 frame: {cids}"
+    assert cids[0] == 1, f"raw_id gần last_center nhất phải giữ #1, thực tế={cids}"
+
+    # 2. WP25b: Edge-Triggered EMA_LOCKED — chỉ ghi event 1 lần khi bước vào chồng lấn, vẫn đếm đủ frame khóa
+    bank2 = AppearanceMemoryBank(max_lost_sec=10.0)
+    bank2.process_frame(
+        frame,
+        1,
+        [
+            {"raw_id": 1, "bbox": (100, 100, 200, 400), "conf": 0.9},
+            {"raw_id": 2, "bbox": (600, 100, 700, 400), "conf": 0.9},
+        ],
+        dt=0.04,
+    )
+    assert bank2.ema_locked_this_frame == 0 and bank2.total_ema_locked_frames == 0
+
+    ema_ev_count = 0
+    for fi in range(2, 7):  # 5 frame chồng lấn liên tiếp
+        bank2.process_frame(
+            frame,
+            fi,
+            [
+                {"raw_id": 1, "bbox": (150, 100, 250, 400), "conf": 0.9},
+                {"raw_id": 2, "bbox": (180, 100, 280, 400), "conf": 0.9},
+            ],
+            dt=0.04,
+        )
+        assert bank2.ema_locked_this_frame == 2
+        ema_ev_count += sum(1 for e in bank2.last_frame_events if e.get("type") == "EMA_LOCKED")
+    assert ema_ev_count == 2, f"Edge-triggered EMA_LOCKED chỉ được nổ 1 lần/track (2), thực tế={ema_ev_count}"
+    assert bank2.total_ema_locked_frames == 10, f"Tổng frame khóa EMA phải là 10, thực tế={bank2.total_ema_locked_frames}"
+
+    # Tách ra -> mở khóa, rồi chồng lại -> phải tái kích hoạt 1 lần nữa
+    bank2.process_frame(
+        frame,
+        7,
+        [
+            {"raw_id": 1, "bbox": (100, 100, 200, 400), "conf": 0.9},
+            {"raw_id": 2, "bbox": (600, 100, 700, 400), "conf": 0.9},
+        ],
+        dt=0.04,
+    )
+    assert bank2.ema_locked_this_frame == 0
+    bank2.process_frame(
+        frame,
+        8,
+        [
+            {"raw_id": 1, "bbox": (150, 100, 250, 400), "conf": 0.9},
+            {"raw_id": 2, "bbox": (180, 100, 280, 400), "conf": 0.9},
+        ],
+        dt=0.04,
+    )
+    rearm_cnt = sum(1 for e in bank2.last_frame_events if e.get("type") == "EMA_LOCKED")
+    assert rearm_cnt == 2, f"EMA_LOCKED phải tái kích hoạt khi chồng lấn lại, thực tế={rearm_cnt}"
+
+    # 3. WP26: Hủy ghost [HOLD] ngay khi box active mới đè lên cùng người (IoU > 0.55 hoặc IoMin > 0.80)
+    assert abs(compute_iomin((500, 200, 600, 400), (505, 205, 595, 310)) - 1.0) < 1e-6
+    dt_real = 1.0 / 26.3
+    stab = BBoxStabilizer(fps=26.3, max_hold_sec=0.25, occluded_hold_sec=0.45, locked_hold_sec=0.50)
+    stab.update(
+        1,
+        [
+            {"track_id": 20, "bbox": (500.0, 200.0, 600.0, 400.0), "conf": 0.9},  # Sẽ bị #50 thay thế (IoU=0.82)
+            {"track_id": 21, "bbox": (100.0, 200.0, 200.0, 400.0), "conf": 0.9},  # Sẽ bị #51 lồng bên trong (IoMin=1.0)
+            {"track_id": 22, "bbox": (750.0, 200.0, 850.0, 400.0), "conf": 0.9},  # Mục tiêu đang LOCKED
+        ],
+        dt=dt_real,
+        frame_shape=(540, 960),
+        locked_id=22,
+    )
+    out_sup = stab.update(
+        2,
+        [
+            {"track_id": 50, "bbox": (510.0, 200.0, 610.0, 400.0), "conf": 0.9},
+            {"track_id": 51, "bbox": (105.0, 205.0, 195.0, 310.0), "conf": 0.9},
+            {"track_id": 52, "bbox": (760.0, 200.0, 860.0, 400.0), "conf": 0.9},
+        ],
+        dt=dt_real,
+        frame_shape=(540, 960),
+        locked_id=22,
+    )
+    sup_ids = {o["track_id"] for o in out_sup}
+    assert 20 not in sup_ids, f"Ghost HOLD #20 (IoU=0.82) phải bị hủy ngay, thực tế={sup_ids}"
+    assert 21 not in sup_ids, f"Ghost HOLD #21 (IoMin=1.0) phải bị hủy ngay, thực tế={sup_ids}"
+    assert 22 in sup_ids, f"Mục tiêu đang LOCKED #22 phải được bảo vệ HOLD, thực tế={sup_ids}"
+
+    # 4. WP27: _AsyncJpegEncoder HD (1280px, quality=82) + DebugTelemetryStore reverse event filter
+    got_evt = threading.Event()
+    captured = {}
+
+    def _on_pub(state, jpeg, updates):
+        captured["state"] = state
+        captured["jpeg"] = jpeg
+        captured["updates"] = updates
+        got_evt.set()
+
+    enc = _AsyncJpegEncoder(_on_pub, max_dim=1280, quality=82)
+    try:
+        hd_frame = np.full((732, 1474, 3), 90, dtype=np.uint8)
+        cv2.rectangle(hd_frame, (100, 100), (400, 500), (0, 215, 255), 3)
+        enc.submit(hd_frame, "live", {"tag": "hd_test"})
+        assert got_evt.wait(timeout=3.0), "_AsyncJpegEncoder không xuất JPEG kịp thời!"
+        jb = captured["jpeg"]
+        assert jb.startswith(b"\xff\xd8") and len(jb) > 1000
+        dec = cv2.imdecode(np.frombuffer(jb, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert dec is not None and dec.shape[1] == 1280 and dec.shape[0] == 636, f"Kích thước HD sai: {None if dec is None else dec.shape}"
+        assert captured["state"] == "live" and captured["updates"]["tag"] == "hd_test"
+    finally:
+        enc.close()
+    assert not enc._thread.is_alive(), "_AsyncJpegEncoder chưa tắt luồng nền sạch!"
+
+    store = BBoxTelemetryStore()
+    store.start_session("wp27_rev", model="yolo26n_merged", source_type="g3")
+    for idx in range(1, 11):
+        ev_type = "REID_OK" if idx % 2 == 0 else "EMA_LOCKED"
+        store.record_frame(idx, [], [], {"state": "live"}, layer4_events=[{"type": ev_type, "cid": idx}])
+    snap = store.get_snapshot(limit=50, event_limit=3, event_filter="REID")
+    cids_rev = [e["cid"] for e in snap["session_events"]]
+    assert cids_rev == [6, 8, 10], f"Quét ngược event_limit=3 sai thứ tự: {cids_rev}"
+    print("  --> PASS: test_wp25_to_wp27_unique_cid_hold_suppression_and_async_jpeg")
+
+
+def test_wp29_wp30_concurrency_fragmented_mp4_leak_and_g3_reattach():
+    """Kiểm chứng Pha 1 (WP29-WP30): Thread-safe MemoryBank, Fragmented MP4, OO Matplotlib, RAM 8h & G3 Auto-Reattach."""
+    import cv2
+    from src.debug_dashboard import BBoxTelemetryStore
+    from src.pipeline import H264VideoWriter
+    from src.visualizer import TrackingVisualizer
+
+    # 1. Thread-safe AppearanceMemoryBank (RLock) + tự dọn id_remap_table khi hết hạn
+    frame = np.full((360, 640, 3), 180, dtype=np.uint8)
+    frame[80:280, 120:220] = (40, 140, 210)
+    bank = AppearanceMemoryBank(max_lost_sec=0.2)
+    errors = []
+
+    def _ai_writer():
+        try:
+            for i in range(1, 60):
+                dets = [{"raw_id": 1, "bbox": (120, 80, 220, 280), "conf": 0.9}] if i % 3 != 0 else []
+                bank.process_frame(frame, i, dets, dt=0.05)
+        except Exception as exc:
+            errors.append(exc)
+
+    def _http_locker():
+        try:
+            for _ in range(60):
+                bank.lock_target(1)
+                _ = bank.get_prototype_bank_snapshot()
+                bank.unlock_target()
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_ai_writer)
+    t2 = threading.Thread(target=_http_locker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not errors, f"Data race trên AppearanceMemoryBank: {errors}"
+    # Cho hết hạn lost_tracks (>0.2s) -> id_remap_table phải tự dọn sạch
+    for k in range(61, 70):
+        bank.process_frame(frame, k, [], dt=0.05)
+    assert len(bank.lost_tracks) == 0 and len(bank.id_remap_table) == 0, \
+        f"id_remap_table chưa được dọn sạch khi track hết hạn: {bank.id_remap_table}"
+
+    # 2. Fragmented MP4 hợp lệ & đọc lại được bằng OpenCV
+    tmp_fmp4 = ROOT / "local" / "tmp_test_fmp4.mp4"
+    if tmp_fmp4.exists():
+        tmp_fmp4.unlink()
+    try:
+        w = H264VideoWriter(str(tmp_fmp4), fps=30.0, width=320, height=180, crf=20, use_wall_clock=True)
+        dummy = np.full((180, 320, 3), 64, dtype=np.uint8)
+        ts = 10.0
+        for _ in range(30):
+            w.write(dummy, timestamp_sec=ts)
+            ts += 1.0 / 30.0
+        w.release()
+        w.write(dummy, timestamp_sec=ts)  # Ghi sau release() không được crash
+        assert tmp_fmp4.is_file() and tmp_fmp4.stat().st_size > 1000
+        cap = cv2.VideoCapture(str(tmp_fmp4))
+        ok_f, fr = cap.read()
+        cap.release()
+        assert ok_f and fr is not None and fr.shape[:2] == (180, 320)
+    finally:
+        if tmp_fmp4.exists():
+            tmp_fmp4.unlink()
+
+    # 3. Matplotlib OO API + _export_lock gọi song song từ 2 thread + _session_events xoay vòng deque(maxlen=10000)
+    store = BBoxTelemetryStore()
+    store.start_session("wp31_concurrent", model="yolo26n_merged", source_type="g3")
+    for idx in range(1, 20):
+        d = [{"track_id": 1, "bbox": (100.0 + idx, 100.0, 180.0 + idx, 260.0), "conf": 0.9}]
+        store.record_frame(idx, d, d, {"state": "live", "fps": 30.0}, layer4_events=[{"type": "REID_OK", "cid": idx}])
+    exp_results = []
+    exp_errs = []
+
+    def _do_exp():
+        try:
+            exp_results.append(store.export(save_png=True))
+        except Exception as exc:
+            exp_errs.append(exc)
+
+    te1 = threading.Thread(target=_do_exp)
+    te2 = threading.Thread(target=_do_exp)
+    te1.start()
+    te2.start()
+    te1.join(timeout=15.0)
+    te2.join(timeout=15.0)
+    assert not exp_errs and len(exp_results) == 2 and all(r.get("ok") for r in exp_results), f"Export lỗi: {exp_errs}"
+    for r in exp_results:
+        for k in ("json_path", "png_path"):
+            p = Path(r[k]) if r.get(k) else None
+            if p and p.exists():
+                p.unlink()
+
+    # Kiểm chứng _session_events xoay vòng khi > 10,000 (giữ sự kiện mới nhất thay vì đóng băng)
+    store_ring = BBoxTelemetryStore()
+    store_ring.start_session("wp31_ring", model="yolo26n_merged", source_type="g3")
+    for idx in range(1, 10051):
+        store_ring._session_events.append({"type": "REID_OK", "seq": idx})
+    snap_ring = store_ring.get_snapshot(limit=20, event_limit=2, event_filter="ALL")
+    assert snap_ring["session_event_total"] == 10000
+    assert [e["seq"] for e in snap_ring["session_events"]] == [10049, 10050]
+
+    # 4. Bounded RAM 8h cho TrackingVisualizer khi show_trail=False
+    vis = TrackingVisualizer(show_trail=False)
+    canvas = np.zeros((180, 320, 3), dtype=np.uint8)
+    for tid in range(1, 501):
+        vis.draw_stabilized_tracks(canvas, [{"track_id": tid, "bbox": (10, 10, 50, 90), "conf": 0.9}])
+    assert len(vis.track_history) == 0, f"show_trail=False không được tích lũy track_history: {len(vis.track_history)}"
+
+    # 5. G3WindowStreamReceiver tự re-attach khi cửa sổ đóng rồi mở lại (live không chết!)
+    g3_state = {"open": True, "ended": False, "hwnd": 111, "reopens": 0}
+    bgra = np.zeros((180, 320, 4), dtype=np.uint8)
+    bgra[:, :, 2] = 180
+
+    class _ReattachAdapter:
+        def __init__(self, hwnd):
+            g3_state["reopens"] += 1
+            self.hwnd = hwnd
+            self.latest = (time.monotonic(), bgra)
+
+        def ended(self):
+            return g3_state["ended"]
+
+        def close(self):
+            pass
+
+    rx = G3WindowStreamReceiver(
+        source="g3",
+        window_finder=lambda: g3_state["hwnd"],
+        minimized_checker=lambda _: False,
+        open_checker=lambda _: g3_state["open"],
+        capture_factory=_ReattachAdapter,
+        reattach_interval_sec=0.05,
+    )
+    assert rx.open() is True
+    # Đóng cửa sổ đột ngột
+    g3_state["ended"] = True
+    ok_closed, _ = rx.read()
+    assert ok_closed is False and rx.status == "closed"
+    # Cửa sổ mở lại với hwnd mới
+    time.sleep(0.06)
+    g3_state["ended"] = False
+    g3_state["hwnd"] = 222
+    ok_re, fr_re = rx.read()
+    assert ok_re is True and fr_re is not None and rx.status == "live" and rx.hwnd == 222 and g3_state["reopens"] == 2
+    rx.release()
+    print("  --> PASS: test_wp29_wp30_concurrency_fragmented_mp4_leak_and_g3_reattach")
+
+
+def test_wp32_wp33_nms_free_end2end_memory_integrity_and_botsort_gmc():
+    """Kiểm chứng Pha 2 (WP32-WP33): YOLO26 Native NMS-Free thật (nms_calls=0), không dual-dict, reset sạch & GMC kháng foreground."""
+    import cv2
+    import torchvision
+    from src.bbox_stabilizer import GlobalMotionEstimator
+    from src.detector import UAVDetector
+    from src.tracker import UAVTracker
+
+    # 1. WP32: Kiểm chứng spy torchvision.ops.nms trên frame thật có người -> end2end=True: 0 NMS, end2end=False: >=1 NMS
+    cap_real = cv2.VideoCapture(str(ROOT / "data" / "gettyimages-2281108543-640_adpp.mp4"))
+    ok_r, dummy_img = cap_real.read()
+    cap_real.release()
+    assert ok_r and dummy_img is not None
+    orig_nms = torchvision.ops.nms
+    nms_calls = []
+
+    def _spy_nms(*a, **kw):
+        nms_calls.append(len(a[0]))
+        return orig_nms(*a, **kw)
+
+    try:
+        det_e2e = UAVDetector(model_path="yolo26n_merged", use_fp16=True, end2end=True)
+        _ = det_e2e.predict(dummy_img)  # warmup AutoBackend
+        torchvision.ops.nms = _spy_nms
+        nms_calls.clear()
+        r_e2e = det_e2e.predict(dummy_img)
+        assert len(r_e2e.boxes) > 0 and len(nms_calls) == 0, \
+            f"end2end=True predict() phải phát hiện người với 0 lần NMS (boxes={len(r_e2e.boxes)}, nms={len(nms_calls)})!"
+        assert getattr(det_e2e.model.predictor.model, "end2end", False) is True
+        tr_e2e = UAVTracker(detector=det_e2e, tracker_type="bytetrack", use_memory=True)
+        _ = tr_e2e.track(dummy_img, frame_idx=1, dt=0.04)
+        assert len(nms_calls) == 0, f"end2end=True track() vẫn gọi torchvision.ops.nms ({len(nms_calls)} lần)!"
+
+        # Kiểm chứng WP33.2: reset() phải xóa sạch predictor.trackers và vẫn chạy lại track() an toàn
+        pred = getattr(det_e2e.model, "predictor", None)
+        assert pred is not None and hasattr(pred, "trackers") and len(pred.trackers) >= 1
+        tr_e2e.reset()
+        assert not hasattr(pred, "trackers"), "UAVTracker.reset() chưa xóa sạch predictor.trackers!"
+        _ = tr_e2e.track(dummy_img, frame_idx=1, dt=0.04)
+        assert hasattr(pred, "trackers") and len(pred.trackers) >= 1
+
+        # Đối chứng end2end=False (legacy one2many + NMS)
+        torchvision.ops.nms = orig_nms
+        det_nms = UAVDetector(model_path="yolo26n_merged", use_fp16=True, end2end=False)
+        _ = det_nms.predict(dummy_img)
+        torchvision.ops.nms = _spy_nms
+        nms_calls.clear()
+        r_nms = det_nms.predict(dummy_img)
+        assert len(r_nms.boxes) > 0 and len(nms_calls) >= 1, \
+            f"end2end=False phải chạy nhánh legacy one2many + NMS (boxes={len(r_nms.boxes)}, nms={len(nms_calls)})!"
+        assert getattr(det_nms.model.predictor.model, "end2end", True) is False
+    finally:
+        torchvision.ops.nms = orig_nms
+
+    # 2. WP33.1: Chặn Dual-Dict State Corruption khi raw_id cũ trượt Re-ID lúc cid đang ở lost_tracks
+    f_blue = np.full((360, 640, 3), 210, dtype=np.uint8)
+    f_blue[80:280, 120:220] = (220, 40, 20)   # Người A áo xanh dương đậm
+    f_red = np.full((360, 640, 3), 210, dtype=np.uint8)
+    f_red[80:280, 120:220] = (20, 30, 230)    # Người B hoàn toàn khác màu (đỏ)
+
+    bank = AppearanceMemoryBank(max_lost_sec=10.0)
+    o1 = bank.process_frame(f_blue, 1, [{"raw_id": 7, "bbox": (120, 80, 220, 280), "conf": 0.9}], dt=0.04)
+    assert o1[0]["track_id"] == 1
+    bank.process_frame(f_blue, 2, [], dt=0.04)  # #1 sang lost_tracks
+    assert 1 in bank.lost_tracks and 1 not in bank.active_tracks
+    # Cùng raw_id=7 quay lại nhưng khác hẳn màu (trượt Re-ID) -> PHẢI cấp #2 mới, giữ nguyên #1 ở lost_tracks!
+    o3 = bank.process_frame(f_red, 3, [{"raw_id": 7, "bbox": (120, 80, 220, 280), "conf": 0.9}], dt=0.04)
+    assert o3[0]["track_id"] == 2, f"Trượt Re-ID nhưng bị ghi đè lại #1 (dual-dict corruption): {o3}"
+    assert set(bank.active_tracks.keys()).isdisjoint(set(bank.lost_tracks.keys())), "Phát hiện ID tồn tại ở cả active lẫn lost!"
+    assert bank.get_summary()["unique_canonical_ids"] == 2
+
+    # 3. WP33.3: GlobalMotionEstimator (Sparse LK + RANSAC + Foreground Mask) kháng Foreground Hijacking 40%
+    rng = np.random.default_rng(42)
+    bg = cv2.GaussianBlur(rng.integers(0, 255, (360, 640, 3), dtype=np.uint8), (5, 5), 1.5)
+    fg_patch = cv2.GaussianBlur(rng.integers(0, 255, (260, 240, 3), dtype=np.uint8), (5, 5), 1.0)
+    f1 = bg.copy()
+    f1[50:310, 180:420] = fg_patch
+    f2 = bg.copy()
+    f2[50:310, 225:465] = fg_patch  # Người lớn chiếm giữa ảnh dịch mạnh +45px, nền ĐỨNG YÊN!
+    gme = GlobalMotionEstimator()
+    gme.estimate(f1)
+    dx_fg, dy_fg, q_fg = gme.estimate(f2, fg_boxes=[(180.0, 50.0, 420.0, 310.0)])
+    assert abs(dx_fg) < 2.0 and abs(dy_fg) < 2.0 and q_fg > 0.5, \
+        f"GMC bị người chiếm giữa ảnh cướp phổ chuyển động: dx={dx_fg:.2f}, dy={dy_fg:.2f}, q={q_fg:.2f}"
+    print("  --> PASS: test_wp32_wp33_nms_free_end2end_memory_integrity_and_botsort_gmc")
+
+
+def test_nested_box_handler_protects_real_people_and_locked_target():
+    """Kiểm chứng bộ xử lý lồng hộp Tầng 5: xóa hộp bán thân/trùng lặp, bảo vệ 2 người thật độc lập & locked_id."""
+    from src.bbox_stabilizer import BBoxStabilizer
+
+    stab = BBoxStabilizer(fps=30.0, suppress_nested=True)
+    # 1. Người #1 toàn thân (100..280, 100..460) + hộp bán thân #9 sinh trực tiếp bên trong (115..265, 110..260, IoMin=1.0)
+    out1 = stab.update(
+        1,
+        [
+            {"track_id": 1, "bbox": (100.0, 100.0, 280.0, 460.0), "conf": 0.85},
+            {"track_id": 9, "bbox": (115.0, 110.0, 265.0, 260.0), "conf": 0.65},
+        ],
+        frame_shape=(720, 1280),
+    )
+    assert [o["track_id"] for o in out1] == [1], f"Hộp bán thân lồng #9 phải bị lọc bỏ: {out1}"
+    assert stab.last_nested_suppressed == 1 and stab.total_nested_suppressed == 1
+
+    # 2. Hộp trùng lặp gần khít (IoU > 0.70): #1 đã có lịch sử vs #12 mới đè lên -> giữ #1, lọc #12
+    out2 = stab.update(
+        2,
+        [
+            {"track_id": 1, "bbox": (100.0, 100.0, 280.0, 460.0), "conf": 0.80},
+            {"track_id": 12, "bbox": (104.0, 105.0, 276.0, 455.0), "conf": 0.88},
+        ],
+        frame_shape=(720, 1280),
+    )
+    assert [o["track_id"] for o in out2] == [1], f"Hộp trùng lặp #12 phải nhường track gốc #1: {out2}"
+
+    # 3. Bảo vệ 2 người thật: người #2 (nhỏ hơn, vd trẻ em) đi độc lập 6 frame ngoài khung #1 rồi mới bước đứng trước #1 (chân ngang nhau)
+    for f in range(3, 9):
+        stab.update(
+            f,
+            [
+                {"track_id": 1, "bbox": (100.0, 100.0, 280.0, 460.0), "conf": 0.85},
+                {"track_id": 2, "bbox": (500.0 - f * 20, 220.0, 600.0 - f * 20, 455.0), "conf": 0.82},
+            ],
+            frame_shape=(720, 1280),
+        )
+    # Frame 9: #2 đứng ngay phía trước #1 (IoMin=1.0, nhưng independent_hits >= 5 và chân gần đáy y2=455 vs 460) -> PHẢI GIỮ CẢ 2!
+    out_real2 = stab.update(
+        9,
+        [
+            {"track_id": 1, "bbox": (100.0, 100.0, 280.0, 460.0), "conf": 0.85},
+            {"track_id": 2, "bbox": (140.0, 220.0, 240.0, 455.0), "conf": 0.82},
+        ],
+        frame_shape=(720, 1280),
+    )
+    assert {o["track_id"] for o in out_real2} == {1, 2}, f"Không được xóa nhầm người thật #2 đã đi độc lập: {out_real2}"
+
+    # 4. Bảo vệ người thật đứng xa phía sau vai (w_small / w_big = 199/790 = 0.25 < 0.45, như VID_080017!)
+    out_bg = stab.update(
+        10,
+        [
+            {"track_id": 1, "bbox": (323.0, 196.0, 1113.0, 1076.0), "conf": 0.92},
+            {"track_id": 3, "bbox": (502.0, 378.0, 701.0, 596.0), "conf": 0.74},
+        ],
+        frame_shape=(1080, 1920),
+    )
+    assert {o["track_id"] for o in out_bg} == {1, 3}, f"Không được xóa người thật phía sau vai: {out_bg}"
+
+    # 5. Bảo vệ locked_id tuyệt đối ngay cả khi hộp nhỏ hơn lồng trong hộp lớn
+    out_lk = stab.update(
+        11,
+        [
+            {"track_id": 1, "bbox": (100.0, 100.0, 280.0, 460.0), "conf": 0.90},
+            {"track_id": 77, "bbox": (120.0, 120.0, 240.0, 260.0), "conf": 0.60},
+        ],
+        frame_shape=(720, 1280),
+        locked_id=77,
+    )
+    assert 77 in {o["track_id"] for o in out_lk}, "Không bao giờ được lọc bỏ mục tiêu đang khóa locked_id!"
+    print("  --> PASS: test_nested_box_handler_protects_real_people_and_locked_target")
+
+
 if __name__ == "__main__":
     print("=" * 72)
     print("🧪 CHẠY BỘ KIỂM THỬ TÍCH HỢP GCS WEB APP, G3 & C2 2 CHIỀU")
@@ -846,6 +1306,10 @@ if __name__ == "__main__":
     test_g3_autocrop_and_bbox_stabilizer_60fps_spike_gating()
     test_memory_time_based_part_reid_and_occlusion_hold()
     test_multi_prototype_bank_and_anti_pingpong()
+    test_wp25_to_wp27_unique_cid_hold_suppression_and_async_jpeg()
+    test_wp29_wp30_concurrency_fragmented_mp4_leak_and_g3_reattach()
+    test_wp32_wp33_nms_free_end2end_memory_integrity_and_botsort_gmc()
+    test_nested_box_handler_protects_real_people_and_locked_target()
     print("=" * 72)
-    print("[✓] TẤT CẢ 11/11 BÀI KIỂM THỬ TÍCH HỢP ĐỀU PASS 100%!")
+    print("[✓] TẤT CẢ 15/15 BÀI KIỂM THỬ TÍCH HỢP ĐỀU PASS 100%!")
     print("=" * 72)

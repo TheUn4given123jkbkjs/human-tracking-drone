@@ -31,18 +31,24 @@ h1{font-size:clamp(1.75rem,3.4vw,3.2rem);line-height:1.02;letter-spacing:-.055em
 .panels[data-mode=live] .split-handle:hover::before,.panels[data-mode=live] .split-handle.active::before{background:var(--teal);height:72px}
 .panels[data-mode=live] .map-panel{grid-column:3;grid-row:1;display:flex;flex-direction:column}
 .panels[data-mode=live] .video-stage{aspect-ratio:auto;flex:0 0 auto;height:max(320px,calc(100dvh - 282px));max-height:max(320px,calc(100dvh - 282px));background:#000}
-.panels[data-mode=live] .map-stage{flex:0 0 auto;height:max(320px,calc(100dvh - 306px));max-height:max(320px,calc(100dvh - 306px))}
+.panels[data-mode=live] .map-stage{flex:1 1 auto;min-height:max(320px,calc(100dvh - 246px))}
 body.resizing{cursor:col-resize;user-select:none}
 body.resizing *{cursor:col-resize!important}
 .panel-heading{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.75rem 1rem}
-.heading-right{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;justify-content:flex-end}
+.map-heading{position:relative;z-index:20}
+.heading-right{display:flex;align-items:center;gap:.45rem;flex-wrap:nowrap;justify-content:flex-end}
 .heading-right select{padding:.34rem .55rem;font-size:.77rem}
+.tools-menu{position:relative;display:inline-flex;align-items:center}
+.hamburger-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:32px;height:30px;padding:0;font-size:1rem;line-height:1}
+.hamburger-btn[data-active-tool=true]{border-color:#438c7c;color:#b1fae6;background:#163d39}
+.hamburger-btn[data-active-tool=true]::after{content:"";position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--teal)}
+.tools-dropdown{position:absolute;top:calc(100% + 6px);right:0;z-index:40;min-width:176px;padding:6px;border-radius:8px;background:var(--surface);border:1px solid #395062;box-shadow:0 10px 28px #000a;display:grid;gap:4px}
+.tools-dropdown button,.tools-dropdown .import{display:flex;align-items:center;width:100%;text-align:left;padding:.46rem .65rem;font-size:.8rem}
+.tools-dropdown .divider{width:100%;height:1px;margin:2px 0;background:var(--line)}
 h2{font-size:1.14rem;letter-spacing:-.025em}
 .chip{padding:.28rem .5rem;border-radius:5px;background:#173830;color:#a3f3db;font-size:.72rem;font-weight:750;text-align:center}
 .chip.warn{background:#4f3518;color:#ffd49c}
 .chip.danger{background:#5e1d24;color:#ffc4ca}
-.tools{padding:0 .8rem .7rem;flex-wrap:wrap}
-.tools button,.import{padding:.4rem .55rem;font-size:.77rem}
 .divider{width:1px;height:20px;background:var(--line)}
 .import input{position:absolute;width:1px;height:1px;overflow:hidden;opacity:0}
 .map-stage{position:relative;height:clamp(290px,49vh,625px);background:#14232c;isolation:isolate}

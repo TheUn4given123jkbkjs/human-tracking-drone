@@ -19,6 +19,7 @@ Ví dụ chạy:
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -26,7 +27,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -260,9 +260,14 @@ def _plot_bbox_flagging_chart(
     title: str,
     output_png: Path,
 ):
+    """Vẽ biểu đồ BBOX Flagging 3 tầng bằng Matplotlib OO API (Figure + FigureCanvasAgg), không dùng pyplot toàn cục."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
     frames = np.arange(n_frames)
-    fig, axes = plt.subplots(3, 1, figsize=(15, 9), sharex=True, dpi=140)
-    fig.patch.set_facecolor("white")
+    fig = Figure(figsize=(15, 9), dpi=140, facecolor="white")
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(3, 1, sharex=True)
 
     colors = ["#c96d2d", "#2c7fb8", "#238b45", "#8856a7"]
     ff_markers = ["x", "^", "s", "o"]
@@ -324,8 +329,10 @@ def _plot_bbox_flagging_chart(
     axes[0].legend(loc="upper right", ncol=3, fontsize=8.2, framealpha=0.9)
     axes[2].set_xlabel("Frame index (nền vàng = giao thoa giữa 2 mục tiêu; ×/▲ = forward-fill; ◇ = spike bất thường)", fontsize=10, fontweight="bold")
     fig.tight_layout()
-    fig.savefig(output_png, bbox_inches="tight")
-    plt.close(fig)
+    tmp_png = Path(str(output_png) + ".tmp.png")
+    fig.savefig(tmp_png, bbox_inches="tight")
+    fig.clear()
+    os.replace(tmp_png, output_png)
 
 
 def main():

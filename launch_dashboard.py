@@ -9,6 +9,7 @@ Tách biệt rõ 2 cửa sổ & 2 thư mục kết quả trong `outputs/`:
 import argparse
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
 import threading
 from pathlib import Path
@@ -38,7 +39,10 @@ def main():
     RUNTIME_DIR.mkdir(exist_ok=True)
     (ROOT / DEFAULT_OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
     (ROOT / DEFAULT_TELEMETRY_DIR).mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(filename=RUNTIME_DIR / "dashboard.log", level=logging.WARNING, encoding="utf-8")
+    logging.basicConfig(
+        handlers=[RotatingFileHandler(RUNTIME_DIR / "dashboard.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")],
+        level=logging.WARNING,
+    )
 
     url = f"http://127.0.0.1:{args.port}"
     debug_url = f"http://127.0.0.1:{args.debug_port}"

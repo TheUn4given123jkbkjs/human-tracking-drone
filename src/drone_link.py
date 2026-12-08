@@ -158,10 +158,10 @@ class LocalMockDroneLink(BaseDroneLink):
         self.endpoint = "local://mock-drone"
         self._search_timeout = search_timeout_seconds
         self._controller: Optional[TargetMissionController] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._home_lat = 10.7769
         self._home_lon = 106.7009
-        self._start_ts = time.time()
+        self._start_ts = time.monotonic()
         if memory_bank is not None:
             self._controller = TargetMissionController(memory_bank, search_timeout_seconds=search_timeout_seconds)
 
@@ -171,23 +171,24 @@ class LocalMockDroneLink(BaseDroneLink):
             self._home_lon = float(lon)
 
     def get_status(self) -> Dict[str, Any]:
-        if self.connected:
-            elapsed = time.time() - self._start_ts
-            angle = elapsed * 0.22  # Bay tuần tra vòng tròn bán kính ~45m quanh trạm
-            radius_m = 45.0
-            dlat = (radius_m * math.cos(angle)) / 111320.0
-            dlon = (radius_m * math.sin(angle)) / (111320.0 * max(0.2, math.cos(math.radians(self._home_lat))))
-            heading_deg = (math.degrees(angle) + 90.0) % 360.0
-            self.drone_gps = {
-                "lat": round(self._home_lat + dlat, 7),
-                "lon": round(self._home_lon + dlon, 7),
-                "alt": 28.0,
-                "heading": round(heading_deg, 1),
-                "speed": 6.5,
-                "ts": time.time(),
-                "simulated": True,
-            }
-        return super().get_status()
+        with self._lock:
+            if self.connected:
+                elapsed = time.monotonic() - self._start_ts
+                angle = elapsed * 0.22  # Bay tuần tra vòng tròn bán kính ~45m quanh trạm
+                radius_m = 45.0
+                dlat = (radius_m * math.cos(angle)) / 111320.0
+                dlon = (radius_m * math.sin(angle)) / (111320.0 * max(0.2, math.cos(math.radians(self._home_lat))))
+                heading_deg = (math.degrees(angle) + 90.0) % 360.0
+                self.drone_gps = {
+                    "lat": round(self._home_lat + dlat, 7),
+                    "lon": round(self._home_lon + dlon, 7),
+                    "alt": 28.0,
+                    "heading": round(heading_deg, 1),
+                    "speed": 6.5,
+                    "ts": time.time(),
+                    "simulated": True,
+                }
+            return super().get_status()
 
     def attach_memory_bank(self, memory_bank: Any):
         super().attach_memory_bank(memory_bank)
@@ -198,6 +199,11 @@ class LocalMockDroneLink(BaseDroneLink):
                 )
                 self.fsm_state = self._controller.state.value
                 self.locked_target_id = self._controller.locked_target_id
+            else:
+                self._controller = None
+                self.locked_target_id = None
+                self.fsm_state = DroneFlightState.SEARCH_ALL_IDS.value
+                self.last_center_offset = None
 
     def connect(self) -> Dict[str, Any]:
         with self._lock:
@@ -225,17 +231,18 @@ class LocalMockDroneLink(BaseDroneLink):
             self.rtt_ms = None
 
     def ping(self, timeout_sec: float = 1.5) -> Tuple[bool, Optional[float]]:
-        if not self.connected:
-            return False, None
-        t0 = time.perf_counter()
-        self.tx_count += 1
-        # Mô phỏng độ trễ vòng lặp serialization JSON cục bộ
-        _ = json.loads(json.dumps({"type": "PING", "ts": time.time()}))
-        self.rx_count += 1
-        self.last_rx_time = time.time()
-        self.rtt_ms = max(0.3, (time.perf_counter() - t0) * 1000.0)
-        self.link_state = "CONNECTED"
-        return True, round(self.rtt_ms, 2)
+        with self._lock:
+            if not self.connected:
+                return False, None
+            t0 = time.perf_counter()
+            self.tx_count += 1
+            # Mô phỏng độ trễ vòng lặp serialization JSON cục bộ
+            _ = json.loads(json.dumps({"type": "PING", "ts": time.time()}))
+            self.rx_count += 1
+            self.last_rx_time = time.time()
+            self.rtt_ms = max(0.3, (time.perf_counter() - t0) * 1000.0)
+            self.link_state = "CONNECTED"
+            return True, round(self.rtt_ms, 2)
 
     def send_lock_target(
         self, target_id: int, timeout_sec: float = 1.5, retries: int = 2
@@ -357,21 +364,26 @@ class UDPJsonDroneLink(BaseDroneLink):
         self._pending_events: Dict[str, threading.Event] = {}
         self._pending_replies: Dict[str, Dict[str, Any]] = {}
         self._ping_seq = 0
+        self._last_rx_mono: float = 0.0
 
     def _send_json(self, payload: Dict[str, Any]):
-        if self._sock is None:
+        sock = self._sock
+        if sock is None:
             raise RuntimeError("Socket UDP chưa khởi tạo.")
         raw = json.dumps(payload).encode("utf-8")
-        self._sock.sendto(raw, (self.remote_host, self.remote_port))
+        sock.sendto(raw, (self.remote_host, self.remote_port))
         self.tx_count += 1
 
     def _rx_loop(self):
-        while not self._stop_event.is_set() and self._sock is not None:
+        while not self._stop_event.is_set():
+            sock = self._sock
+            if sock is None:
+                break
             try:
-                data, _ = self._sock.recvfrom(65535)
+                data, _ = sock.recvfrom(65535)
             except socket.timeout:
-                if self.connected and self.last_rx_time > 0:
-                    if (time.time() - self.last_rx_time) > self.lost_timeout_sec:
+                if self.connected and self._last_rx_mono > 0:
+                    if (time.monotonic() - self._last_rx_mono) > self.lost_timeout_sec:
                         self.link_state = "LOST"
                 continue
             except OSError:
@@ -385,6 +397,7 @@ class UDPJsonDroneLink(BaseDroneLink):
             now = time.time()
             self.rx_count += 1
             self.last_rx_time = now
+            self._last_rx_mono = time.monotonic()
             self.link_state = "CONNECTED"
 
             msg_type = str(msg.get("type", "")).upper()
@@ -424,9 +437,9 @@ class UDPJsonDroneLink(BaseDroneLink):
             try:
                 self._ping_seq += 1
                 self._send_json({"type": "PING", "seq": f"hb-{self._ping_seq}", "ts": time.time()})
-            except OSError:
+            except (OSError, RuntimeError):
                 self.link_state = "LOST"
-            if self.last_rx_time > 0 and (time.time() - self.last_rx_time) > self.lost_timeout_sec:
+            if self._last_rx_mono > 0 and (time.monotonic() - self._last_rx_mono) > self.lost_timeout_sec:
                 self.link_state = "LOST"
 
     def _request_with_retry(
@@ -437,13 +450,15 @@ class UDPJsonDroneLink(BaseDroneLink):
         retries: int = 2,
     ) -> Optional[Dict[str, Any]]:
         for _ in range(max(1, retries + 1)):
+            if self._stop_event.is_set() or self._sock is None:
+                return None
             ev = threading.Event()
             with self._pending_lock:
                 self._pending_events[corr_id] = ev
                 self._pending_replies.pop(corr_id, None)
             try:
                 self._send_json(payload)
-            except OSError:
+            except (OSError, RuntimeError):
                 with self._pending_lock:
                     self._pending_events.pop(corr_id, None)
                 return None
@@ -451,7 +466,11 @@ class UDPJsonDroneLink(BaseDroneLink):
             if ev.wait(timeout=timeout_sec):
                 with self._pending_lock:
                     self._pending_events.pop(corr_id, None)
-                    return self._pending_replies.pop(corr_id, None)
+                    rep = self._pending_replies.pop(corr_id, None)
+                if rep is not None:
+                    return rep
+                if self._stop_event.is_set():
+                    return None
 
             with self._pending_lock:
                 self._pending_events.pop(corr_id, None)
@@ -494,21 +513,29 @@ class UDPJsonDroneLink(BaseDroneLink):
 
     def disconnect(self) -> None:
         self._stop_event.set()
-        if self._sock is not None:
+        # Đánh thức toàn bộ lệnh đang chờ ACK để không bị treo HTTP tới 4.5s
+        with self._pending_lock:
+            for ev in self._pending_events.values():
+                ev.set()
+            self._pending_events.clear()
+            self._pending_replies.clear()
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
             try:
-                self._sock.close()
+                sock.close()
             except Exception:
                 pass
-            self._sock = None
         if self._rx_thread is not None:
-            self._rx_thread.join(timeout=0.5)
+            self._rx_thread.join(timeout=0.6)
             self._rx_thread = None
         if self._hb_thread is not None:
-            self._hb_thread.join(timeout=0.5)
+            self._hb_thread.join(timeout=0.6)
             self._hb_thread = None
         self.connected = False
         self.link_state = "DISCONNECTED"
         self.rtt_ms = None
+        self._last_rx_mono = 0.0
         self.locked_target_id = None
         self.fsm_state = DroneFlightState.SEARCH_ALL_IDS.value
         self.last_center_offset = None

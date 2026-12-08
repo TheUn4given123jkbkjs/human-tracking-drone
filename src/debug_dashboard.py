@@ -11,6 +11,7 @@ Tách biệt hoàn toàn khỏi `src/web_dashboard.py`:
 
 import argparse
 from collections import deque
+from itertools import islice
 import json
 import logging
 import math
@@ -39,9 +40,10 @@ class BBoxTelemetryStore:
 
     def __init__(self, maxlen: int = 1200):
         self._lock = threading.Lock()
+        self._export_lock = threading.Lock()
         self._history: deque = deque(maxlen=maxlen)
-        self._session_events: List[Dict[str, Any]] = []
         self._max_session_events: int = 10000
+        self._session_events: deque = deque(maxlen=self._max_session_events)
         self._event_counts: Dict[str, int] = {}
         self._prototype_bank: Dict[str, Any] = {}
         self._layers_latest: Dict[str, Any] = {}
@@ -228,8 +230,7 @@ class BBoxTelemetryStore:
                     ev_copy.setdefault("t", t_rel)
                     etype = str(ev_copy.get("type", "INFO"))
                     self._event_counts[etype] = self._event_counts.get(etype, 0) + 1
-                    if len(self._session_events) < self._max_session_events:
-                        self._session_events.append(ev_copy)
+                    self._session_events.append(ev_copy)
 
             if prototype_bank is not None:
                 self._prototype_bank = prototype_bank
@@ -282,36 +283,51 @@ class BBoxTelemetryStore:
         return {"ok": True}
 
     def get_snapshot(self, limit: int = 600, event_limit: int = 200, event_filter: str = "ALL") -> Dict[str, Any]:
+        hist_lim = max(20, min(1200, int(limit)))
+        ev_lim = int(event_limit) if event_limit else 0
+        ef = (event_filter or "ALL").upper()
         with self._lock:
-            hist = list(self._history)[-max(20, min(1200, int(limit))):]
+            n_hist = len(self._history)
+            start_idx = max(0, n_hist - hist_lim)
+            hist = list(islice(self._history, start_idx, n_hist))
             total_f = self._total_frames
             any_raw = self._any_raw
             any_stab = self._any_stab
             ff_total = self._ff_events
             occ_ff_total = self._occ_ff_events
             sp_total = self._spike_events
-            hits = dict(self._track_hits)
+            total_tracked_ids = len(self._track_hits)
             st = dict(self._meta)
             last_exp = dict(self._last_export) if self._last_export else None
             layers_latest = dict(self._layers_latest)
             ev_counts = dict(self._event_counts)
             proto_bank = dict(self._prototype_bank)
             ev_total = len(self._session_events)
-            ef = (event_filter or "ALL").upper()
             if ef == "ALL":
-                filtered_evs = self._session_events
-            elif ef == "REID":
-                filtered_evs = [e for e in self._session_events if e.get("type") in ("REID_OK", "REMAP_CHANGE", "NEW_ID")]
-            elif ef == "REMAP":
-                filtered_evs = [e for e in self._session_events if e.get("type") in ("REMAP_CHANGE", "ID_PINGPONG", "REID_REJECT")]
-            elif ef == "PROTO":
-                filtered_evs = [e for e in self._session_events if str(e.get("type", "")).startswith("PROTO_")]
+                if ev_lim > 0:
+                    start_ev = max(0, ev_total - ev_lim)
+                    evs_slice = list(islice(self._session_events, start_ev, ev_total))
+                else:
+                    evs_slice = list(self._session_events)
             else:
-                filtered_evs = [e for e in self._session_events if e.get("type") == ef]
-            if event_limit and event_limit > 0:
-                evs_slice = list(filtered_evs[-int(event_limit):])
-            else:
-                evs_slice = list(filtered_evs)
+                if ef == "REID":
+                    match_fn = lambda e: e.get("type") in ("REID_OK", "REMAP_CHANGE", "NEW_ID")
+                elif ef == "REMAP":
+                    match_fn = lambda e: e.get("type") in ("REMAP_CHANGE", "ID_PINGPONG", "REID_REJECT")
+                elif ef == "PROTO":
+                    match_fn = lambda e: str(e.get("type", "")).startswith("PROTO_")
+                else:
+                    match_fn = lambda e: e.get("type") == ef
+                if ev_lim > 0:
+                    evs_slice = []
+                    for ev in reversed(self._session_events):
+                        if match_fn(ev):
+                            evs_slice.append(ev)
+                            if len(evs_slice) >= ev_lim:
+                                break
+                    evs_slice.reverse()
+                else:
+                    evs_slice = [e for e in self._session_events if match_fn(e)]
 
         win_hits: Dict[int, int] = {}
         for item in hist:
@@ -416,55 +432,60 @@ class BBoxTelemetryStore:
             "videos_dir": str(ROOT / DEFAULT_OUTPUT_DIR),
             "telemetry_dir": str(ROOT / DEFAULT_TELEMETRY_DIR),
             "last_export": last_exp,
-            "total_tracked_ids": len(hits),
+            "total_tracked_ids": total_tracked_ids,
         }
 
     def export(self, save_png: bool = True) -> Dict[str, Any]:
         """Xuất JSON (kèm trọn bộ sự kiện Tầng 4 toàn phiên + Prototype Bank) & ảnh PNG 3 tầng vào `outputs/telemetry/`."""
-        snap = self.get_snapshot(limit=1200, event_limit=0, event_filter="ALL")
-        tel_dir = ROOT / DEFAULT_TELEMETRY_DIR
-        tel_dir.mkdir(parents=True, exist_ok=True)
-        with self._lock:
-            tag = self._session_tag or f"session_{time.strftime('%Y%m%d_%H%M%S')}"
-        json_path = tel_dir / f"telemetry_{tag}.json"
-        json_path.write_text(json.dumps(snap, indent=2, ensure_ascii=False), encoding="utf-8")
+        with self._export_lock:
+            snap = self.get_snapshot(limit=1200, event_limit=0, event_filter="ALL")
+            tel_dir = ROOT / DEFAULT_TELEMETRY_DIR
+            tel_dir.mkdir(parents=True, exist_ok=True)
+            with self._lock:
+                tag = self._session_tag or f"session_{time.strftime('%Y%m%d_%H%M%S')}"
+            json_path = tel_dir / f"telemetry_{tag}.json"
+            tmp_json = tel_dir / f".telemetry_{tag}.json.tmp"
+            tmp_json.write_text(json.dumps(snap, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_json, json_path)
 
-        png_path_str = None
-        if save_png and snap["frames"] and snap["selected_ids"]:
-            try:
-                from scripts.analyze_bbox_stability import _plot_bbox_flagging_chart
+            png_path_str = None
+            if save_png and snap["frames"] and snap["selected_ids"]:
+                try:
+                    from scripts.analyze_bbox_stability import _plot_bbox_flagging_chart
 
-                plot_series = {}
-                for tid in snap["selected_ids"]:
-                    s = snap["series"][str(tid)]
-                    plot_series[tid] = {
-                        "raw_x": s["rx"], "raw_y": s["ry"], "raw_L": s["rL"],
-                        "stb_x": s["sx"], "stb_y": s["sy"], "stb_L": s["sL"],
-                        "ff": [i for i, v in enumerate(s["ff"]) if v],
-                        "spikes": [i for i, v in enumerate(s["sp"]) if v],
-                    }
-                cf_set = {i for i, v in enumerate(snap["crossovers"]) if v}
-                png_path = tel_dir / f"bbox_flagging_{tag}.png"
-                _plot_bbox_flagging_chart(
-                    n_frames=len(snap["frames"]),
-                    selected_ids=snap["selected_ids"],
-                    plot_series=plot_series,
-                    crossover_frames=cf_set,
-                    title=f"BBOX Flagging Check ({snap['model']}, {snap['source_type']}, N={len(snap['frames'])}) — Debug Monitor",
-                    output_png=png_path,
-                )
-                png_path_str = str(png_path)
-            except Exception:
-                logging.exception("Export debug telemetry PNG failed")
+                    plot_series = {}
+                    for tid in snap["selected_ids"]:
+                        s = snap["series"][str(tid)]
+                        plot_series[tid] = {
+                            "raw_x": s["rx"], "raw_y": s["ry"], "raw_L": s["rL"],
+                            "stb_x": s["sx"], "stb_y": s["sy"], "stb_L": s["sL"],
+                            "ff": [i for i, v in enumerate(s["ff"]) if v],
+                            "spikes": [i for i, v in enumerate(s["sp"]) if v],
+                        }
+                    cf_set = {i for i, v in enumerate(snap["crossovers"]) if v}
+                    png_path = tel_dir / f"bbox_flagging_{tag}.png"
+                    _plot_bbox_flagging_chart(
+                        n_frames=len(snap["frames"]),
+                        selected_ids=snap["selected_ids"],
+                        plot_series=plot_series,
+                        crossover_frames=cf_set,
+                        title=f"BBOX Flagging Check ({snap['model']}, {snap['source_type']}, N={len(snap['frames'])}) — Debug Monitor",
+                        output_png=png_path,
+                    )
+                    png_path_str = str(png_path)
+                except Exception:
+                    logging.exception("Export debug telemetry PNG failed")
 
-        info = {"ok": True, "json_path": str(json_path), "png_path": png_path_str}
-        with self._lock:
-            self._last_export = {"json_path": str(json_path), "png_path": png_path_str or ""}
-        return info
+            info = {"ok": True, "json_path": str(json_path), "png_path": png_path_str}
+            with self._lock:
+                self._last_export = {"json_path": str(json_path), "png_path": png_path_str or ""}
+            return info
 
 
 class DebugRequestHandler(BaseHTTPRequestHandler):
     """HTTP Handler độc lập cho Debug Dashboard (biểu đồ thời gian thực)."""
+
+    timeout = 5.0
 
     def _send_headers(self):
         self.send_header("Cache-Control", "no-store")
@@ -511,8 +532,12 @@ class DebugRequestHandler(BaseHTTPRequestHandler):
             self.reply(204)
         elif path == "/api/telemetry":
             qs = parse_qs(urlsplit(self.path).query)
-            lim = int(qs.get("limit", ["300"])[0]) if "limit" in qs else 300
-            ev_lim = int(qs.get("event_limit", ["200"])[0]) if "event_limit" in qs else 200
+            try:
+                lim = int(qs.get("limit", ["300"])[0]) if "limit" in qs else 300
+                ev_lim = int(qs.get("event_limit", ["200"])[0]) if "event_limit" in qs else 200
+            except (ValueError, TypeError):
+                self.reply_json(400, {"error": "invalid_query_params"})
+                return
             ev_flt = qs.get("event_filter", ["ALL"])[0] if "event_filter" in qs else "ALL"
             self.reply_json(200, store.get_snapshot(limit=lim, event_limit=ev_lim, event_filter=ev_flt))
         else:
@@ -530,10 +555,10 @@ class DebugRequestHandler(BaseHTTPRequestHandler):
                 self.reply(404)
 
     def do_POST(self):
-        body = self._read_json_body()
         if self.headers.get("Host") != self.server.host or self.headers.get("Origin") != self.server.url:
             self.reply(403)
             return
+        body = self._read_json_body()
 
         path = self.path.split("?", 1)[0]
         store: BBoxTelemetryStore = self.server.store
@@ -610,7 +635,6 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        server.shutdown()
         server.server_close()
 
 

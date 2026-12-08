@@ -3,8 +3,9 @@ Module Quản lý Bộ nhớ Ngoại hình Đa Góc Nhìn (Diversity-Gated Multi
 cho UAV Human Tracking.
 
 Cơ sở khoa học:
-- Non-Redundant Appearance Gallery (Sayed et al., ACM TOG 2022, DOI: 10.1145/3506693):
-  chỉ nạp góc nhìn mới khi đủ khác biệt với toàn bộ prototype đang có và khung hình sạch.
+- LookOut! (Sayed et al., ACM TOG 2022, Vol. 41, No. 3, DOI: 10.1145/3506693): lấy cảm hứng từ
+  khái niệm appearance-encoding gallery lưu trữ đa góc nhìn; nhóm đề xuất cơ chế Diversity-Gated
+  Add-Merge-Evict (K=10) trên vector 864-D 3D HSV Histogram (Adaptive Vertical/Radial) tối ưu CPU.
 - StrongSORT (Du et al., IEEE TMM 2023) & Deep OC-SORT (Maggiolino et al., 2023):
   khóa cập nhật đặc trưng khi che khuất / độ tin cậy thấp để chống ô nhiễm bộ nhớ.
 
@@ -22,6 +23,7 @@ Cơ chế chính (WP14, WP22-WP23):
 
 from collections import deque
 from dataclasses import dataclass
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
@@ -125,6 +127,7 @@ class TrackMemory:
         self.lost_elapsed_sec: float = 0.0
         self.age: int = 1
         self.is_locked: bool = False
+        self.was_ema_locked: bool = False
 
     @property
     def feature_history(self) -> List[np.ndarray]:
@@ -511,13 +514,16 @@ class AppearanceMemoryBank:
         self.lost_tracks: Dict[int, TrackMemory] = {}
 
         self.locked_target_id: Optional[int] = None
+        self._lock = threading.RLock()
 
-        self.reacquired_events: List[Dict[str, Any]] = []
+        self.reacquired_events: deque = deque(maxlen=2000)
         self.last_frame_events: List[Dict[str, Any]] = []
         self.total_reacquired_count: int = 0
         self.total_extractions_performed: int = 0
         self.total_extractions_skipped: int = 0
         self.total_remap_changes: int = 0
+        self.total_ema_locked_frames: int = 0
+        self.ema_locked_this_frame: int = 0
 
     @staticmethod
     def _find_interacting_detections(
@@ -571,18 +577,25 @@ class AppearanceMemoryBank:
 
         return interacting
 
-    def _max_other_active_sim(self, self_cid: int, feat: np.ndarray) -> float:
-        """Tính độ tương đồng lớn nhất của `feat` tới mọi track active KHÁC (Inter-Track Margin Gate)."""
+    def _max_other_active_sim(
+        self,
+        self_cid: int,
+        feat: np.ndarray,
+        slicing_mode: Optional[str] = None,
+    ) -> float:
+        """Tính nhanh độ tương đồng lớn nhất của `feat` tới mọi track active KHÁC cùng `slicing_mode`."""
         if feat is None or feat.size == 0 or len(self.active_tracks) <= 1:
             return 0.0
         best = 0.0
         for other_id, other_tr in self.active_tracks.items():
             if other_id == self_cid or other_tr.mean_feature.size == 0:
                 continue
-            s = other_tr.compute_similarity(feat)
+            if slicing_mode is not None and other_tr.slicing_mode != slicing_mode:
+                continue
+            s = float(np.dot(feat, other_tr.mean_feature))
             if s > best:
                 best = s
-        return best
+        return max(0.0, min(1.0, best))
 
     def _compute_spatial_limit(self, lost_track: TrackMemory) -> float:
         """Scale-Aware Spatial Gate: bán kính Re-ID tỷ lệ theo kích thước người + thời gian mất dấu."""
@@ -591,30 +604,32 @@ class AppearanceMemoryBank:
         return min(self.max_spatial_distance, scale_dist)
 
     def lock_target(self, target_id: int) -> bool:
-        """Khóa một ID cụ thể làm mục tiêu chính."""
-        canonical_id = self.id_remap_table.get(target_id, target_id)
-        if canonical_id in self.active_tracks:
-            self.locked_target_id = canonical_id
-            self.active_tracks[canonical_id].is_locked = True
-            print(f"[*] [MemoryBank] ĐÃ KHÓA MỤC TIÊU CHÍNH: ID #{canonical_id}")
-            return True
-        elif canonical_id in self.lost_tracks:
-            self.locked_target_id = canonical_id
-            self.lost_tracks[canonical_id].is_locked = True
-            print(f"[*] [MemoryBank] ĐÃ KHÓA MỤC TIÊU (Hiện đang trong bộ nhớ Lost): ID #{canonical_id}")
-            return True
-        print(f"[!] [MemoryBank] Không tìm thấy ID #{target_id} để khóa mục tiêu.")
-        return False
+        """Khóa một ID cụ thể làm mục tiêu chính (thread-safe với vòng AI)."""
+        with self._lock:
+            canonical_id = self.id_remap_table.get(target_id, target_id)
+            if canonical_id in self.active_tracks:
+                self.locked_target_id = canonical_id
+                self.active_tracks[canonical_id].is_locked = True
+                print(f"[*] [MemoryBank] ĐÃ KHÓA MỤC TIÊU CHÍNH: ID #{canonical_id}")
+                return True
+            elif canonical_id in self.lost_tracks:
+                self.locked_target_id = canonical_id
+                self.lost_tracks[canonical_id].is_locked = True
+                print(f"[*] [MemoryBank] ĐÃ KHÓA MỤC TIÊU (Hiện đang trong bộ nhớ Lost): ID #{canonical_id}")
+                return True
+            print(f"[!] [MemoryBank] Không tìm thấy ID #{target_id} để khóa mục tiêu.")
+            return False
 
     def unlock_target(self) -> None:
-        """Hủy khóa mục tiêu chính."""
-        if self.locked_target_id is not None:
-            if self.locked_target_id in self.active_tracks:
-                self.active_tracks[self.locked_target_id].is_locked = False
-            if self.locked_target_id in self.lost_tracks:
-                self.lost_tracks[self.locked_target_id].is_locked = False
-            print(f"[*] [MemoryBank] Đã hủy khóa mục tiêu ID #{self.locked_target_id}")
-            self.locked_target_id = None
+        """Hủy khóa mục tiêu chính (thread-safe với vòng AI)."""
+        with self._lock:
+            if self.locked_target_id is not None:
+                if self.locked_target_id in self.active_tracks:
+                    self.active_tracks[self.locked_target_id].is_locked = False
+                if self.locked_target_id in self.lost_tracks:
+                    self.lost_tracks[self.locked_target_id].is_locked = False
+                print(f"[*] [MemoryBank] Đã hủy khóa mục tiêu ID #{self.locked_target_id}")
+                self.locked_target_id = None
 
     def process_frame(
         self,
@@ -626,13 +641,51 @@ class AppearanceMemoryBank:
         """
         Xử lý bộ nhớ ngoại hình đa góc nhìn cho từng frame (hỗ trợ cả frame 0 detection).
         """
+        with self._lock:
+            return self._process_frame_locked(frame, frame_idx, raw_detections, dt=dt)
+
+    def _process_frame_locked(
+        self,
+        frame: np.ndarray,
+        frame_idx: int,
+        raw_detections: List[Dict[str, Any]],
+        dt: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
         step_dt = float(dt) if (dt is not None and dt > 0.0) else (1.0 / self.assumed_fps)
         n_dets = len(raw_detections)
         results: List[Optional[Dict[str, Any]]] = [None] * n_dets
         current_frame_canonical_ids = set()
         frame_events: List[Dict[str, Any]] = []
+        self.ema_locked_this_frame = 0
 
         interacting = self._find_interacting_detections(raw_detections)
+
+        # Chặn tuyệt đối 2 raw_id cùng ánh xạ về 1 canonical_id trong cùng 1 frame (vd f=2621):
+        # chỉ giữ hộp gần last_center nhất cho canonical_id đang active, đẩy hộp phụ sang vòng Re-ID/ID riêng
+        # để bảo toàn 100% đầu ra YOLO26 Native NMS-Free.
+        active_winner_idx: Dict[int, int] = {}
+        for i, det in enumerate(raw_detections):
+            cid = self.id_remap_table.get(det["raw_id"], det["raw_id"])
+            if cid not in self.active_tracks:
+                continue
+            if cid not in active_winner_idx:
+                active_winner_idx[cid] = i
+            else:
+                tr = self.active_tracks[cid]
+                prev_i = active_winner_idx[cid]
+                b_prev, b_cur = raw_detections[prev_i]["bbox"], det["bbox"]
+                d_prev = float(np.hypot(
+                    (b_prev[0] + b_prev[2]) / 2.0 - tr.last_center[0],
+                    (b_prev[1] + b_prev[3]) / 2.0 - tr.last_center[1],
+                ))
+                d_cur = float(np.hypot(
+                    (b_cur[0] + b_cur[2]) / 2.0 - tr.last_center[0],
+                    (b_cur[1] + b_cur[3]) / 2.0 - tr.last_center[1],
+                ))
+                if (d_cur < d_prev - 1e-3) or (
+                    abs(d_cur - d_prev) <= 1e-3 and float(det["conf"]) > float(raw_detections[prev_i]["conf"])
+                ):
+                    active_winner_idx[cid] = i
 
         # Bước 1: Chuẩn bị ứng viên & cập nhật track đang active (có 3 chốt chống ô nhiễm/trôi)
         candidates: List[Dict[str, Any]] = []
@@ -647,16 +700,20 @@ class AppearanceMemoryBank:
             is_clean_for_proto = (not interacting[i]) and (conf >= self.proto_clean_conf)
             cand_mode = self.extractor.infer_slicing_mode(bbox)
 
-            if canonical_id in self.active_tracks:
+            if canonical_id in self.active_tracks and active_winner_idx.get(canonical_id) == i:
                 track = self.active_tracks[canonical_id]
-                if not is_clean_for_proto and track.mean_feature.size > 0:
+                ema_locked_now = (not is_clean_for_proto) and (track.mean_feature.size > 0)
+                if ema_locked_now:
                     force_extract = False
-                    if interacting[i]:
+                    self.total_ema_locked_frames += 1
+                    self.ema_locked_this_frame += 1
+                    # Edge-Triggered: chỉ ghi sự kiện log 1 lần khi BẮT ĐẦU đợt chồng lấn
+                    if interacting[i] and not track.was_ema_locked:
                         frame_events.append({
                             "type": "EMA_LOCKED",
                             "f": frame_idx,
                             "track_id": canonical_id,
-                            "detail": f"#{canonical_id} khóa cập nhật góc nhìn (đang chồng lấn, conf={conf:.2f})",
+                            "detail": f"#{canonical_id} bắt đầu khóa cập nhật góc nhìn (đang chồng lấn, conf={conf:.2f})",
                         })
                 elif not self.adaptive_extraction:
                     force_extract = True
@@ -668,12 +725,13 @@ class AppearanceMemoryBank:
                     force_extract = True
                 else:
                     force_extract = False
+                track.was_ema_locked = bool(ema_locked_now and interacting[i])
 
                 if force_extract:
                     extract_mode = track.slicing_mode if track.hits >= 3 else cand_mode
                     feat = self.extractor.extract(frame, bbox, mode_override=extract_mode)
                     self.total_extractions_performed += 1
-                    other_sim = self._max_other_active_sim(canonical_id, feat)
+                    other_sim = self._max_other_active_sim(canonical_id, feat, slicing_mode=extract_mode)
                 else:
                     extract_mode = track.slicing_mode
                     feat = None
@@ -710,11 +768,12 @@ class AppearanceMemoryBank:
             else:
                 feat = self.extractor.extract(frame, bbox, mode_override=cand_mode)
                 self.total_extractions_performed += 1
+                is_dup_active_cid = (canonical_id in self.active_tracks)
                 cand = {
                     "idx": i,
                     "raw_id": raw_id,
-                    "canonical_id": canonical_id,
-                    "had_prior_remap": (raw_id in self.id_remap_table),
+                    "canonical_id": -1 if is_dup_active_cid else canonical_id,
+                    "had_prior_remap": (False if is_dup_active_cid else (raw_id in self.id_remap_table)),
                     "bbox": bbox,
                     "conf": conf,
                     "feat": feat,
@@ -810,24 +869,55 @@ class AppearanceMemoryBank:
                         composite = eff_sim + prox_bonus + same_id_bonus
                         candidate_pairs.append((composite, eff_sim, idx_pos, lost_id, best_anchor, dist, req_thresh))
 
-            candidate_pairs.sort(key=lambda x: x[0], reverse=True)
-            assigned_cands = set()
-            assigned_lost = set()
+            # Gán khớp 1-1 tối ưu toàn cục bằng thuật toán Hungarian (linear_sum_assignment); fallback greedy nếu thiếu scipy
+            matched_records: List[Tuple[float, float, int, int, int, float, float]] = []
+            if candidate_pairs:
+                cand_ids_u = sorted({p[2] for p in candidate_pairs})
+                lost_ids_u = sorted({p[3] for p in candidate_pairs})
+                pair_lookup: Dict[Tuple[int, int], Tuple[float, float, int, int, int, float, float]] = {}
+                for p in candidate_pairs:
+                    key = (p[2], p[3])
+                    if key not in pair_lookup or p[0] > pair_lookup[key][0]:
+                        pair_lookup[key] = p
+                try:
+                    from scipy.optimize import linear_sum_assignment
 
-            for _, eff_sim, idx_pos, lost_id, best_anchor, dist_px, req_t in candidate_pairs:
-                if idx_pos in assigned_cands or lost_id in assigned_lost:
-                    continue
-                assigned_cands.add(idx_pos)
-                assigned_lost.add(lost_id)
+                    cost = np.full((len(cand_ids_u), len(lost_ids_u)), 1e6, dtype=np.float64)
+                    for r_i, ip in enumerate(cand_ids_u):
+                        for c_i, lid in enumerate(lost_ids_u):
+                            rec = pair_lookup.get((ip, lid))
+                            if rec is not None:
+                                cost[r_i, c_i] = -float(rec[0])
+                    row_ind, col_ind = linear_sum_assignment(cost)
+                    for r_i, c_i in zip(row_ind, col_ind):
+                        if cost[r_i, c_i] < 1e5:
+                            matched_records.append(pair_lookup[(cand_ids_u[r_i], lost_ids_u[c_i])])
+                except Exception:
+                    candidate_pairs.sort(key=lambda x: x[0], reverse=True)
+                    used_c, used_l = set(), set()
+                    for rec in candidate_pairs:
+                        if rec[2] in used_c or rec[3] in used_l:
+                            continue
+                        used_c.add(rec[2])
+                        used_l.add(rec[3])
+                        matched_records.append(rec)
 
+            matched_lost_ids = {rec[3] for rec in matched_records}
+            for _, eff_sim, idx_pos, lost_id, best_anchor, dist_px, req_t in matched_records:
                 cand = candidates[idx_pos]
                 raw_id = cand["raw_id"]
                 prev_mapped = self.id_remap_table.get(raw_id)
                 bbox = cand["bbox"]
 
-                reacquired_track = self.lost_tracks.pop(lost_id)
+                reacquired_track = self.lost_tracks.pop(lost_id, None)
+                if reacquired_track is None:
+                    continue
                 feat_for_update = cand["feat_by_mode"].get(reacquired_track.slicing_mode, cand["feat"])
-                other_sim = self._max_other_active_sim(lost_id, feat_for_update) if cand["is_clean"] else 0.0
+                other_sim = (
+                    self._max_other_active_sim(lost_id, feat_for_update, slicing_mode=reacquired_track.slicing_mode)
+                    if cand["is_clean"]
+                    else 0.0
+                )
                 p_ev = reacquired_track.update(
                     feat_for_update,
                     bbox,
@@ -845,8 +935,11 @@ class AppearanceMemoryBank:
                 current_frame_canonical_ids.add(lost_id)
 
                 # Khử track song sinh ngắn hạn nằm đè đúng cùng vị trí trong lost_tracks (dứt điểm #5 <-> #9)
+                # Tuyệt đối KHÔNG xóa các other_lid đã được xếp lịch khớp trong cùng frame (`matched_lost_ids`)!
                 twin_limit = max(45.0, 0.55 * reacquired_track.last_box_size)
                 for other_lid in list(self.lost_tracks.keys()):
+                    if other_lid in matched_lost_ids:
+                        continue
                     otr = self.lost_tracks[other_lid]
                     if otr.is_locked or otr.hits > 5:
                         continue
@@ -912,7 +1005,12 @@ class AppearanceMemoryBank:
             bbox = cand["bbox"]
             feat = cand["feat"]
 
-            if raw_id in self.id_remap_table and self.id_remap_table[raw_id] not in self.active_tracks:
+            # Chặn lỗi Dual-Dict State Corruption: chỉ tái dùng ID cũ nếu không nằm trong CẢ active_tracks LẪN lost_tracks
+            if (
+                raw_id in self.id_remap_table
+                and self.id_remap_table[raw_id] not in self.active_tracks
+                and self.id_remap_table[raw_id] not in self.lost_tracks
+            ):
                 assigned_id = self.id_remap_table[raw_id]
             else:
                 assigned_id = self.next_canonical_id
@@ -983,53 +1081,62 @@ class AppearanceMemoryBank:
                         "detail": f"Giải phóng #{lid} sau {tr.lost_elapsed_sec:.1f}s ({len(tr.prototypes)} góc nhìn)",
                     })
                     del self.lost_tracks[lid]
+                    # Dọn sạch khóa chết trong id_remap_table để tránh phình RAM khi chạy 8 giờ liên tục
+                    stale_raws = [rid for rid, cid in self.id_remap_table.items() if cid == lid]
+                    for rid in stale_raws:
+                        del self.id_remap_table[rid]
 
         self.last_frame_events = frame_events
         return [r for r in results if r is not None]
 
     def get_prototype_bank_snapshot(self, max_tracks: int = 20) -> Dict[str, Any]:
         """Trả bản tóm tắt các góc nhìn (`anchor_frame`) của toàn bộ track active + lost gần nhất."""
-        snap: Dict[str, Any] = {}
-        for tid, tr in sorted(self.active_tracks.items()):
-            snap[str(tid)] = tr.get_prototype_summary("active")
-        # Bổ sung thêm các track lost mới nhất (sắp theo lost_elapsed_sec tăng dần)
-        lost_sorted = sorted(self.lost_tracks.items(), key=lambda kv: kv[1].lost_elapsed_sec)
-        for tid, tr in lost_sorted:
-            if len(snap) >= max_tracks:
-                break
-            snap[str(tid)] = tr.get_prototype_summary("lost")
-        return snap
+        with self._lock:
+            snap: Dict[str, Any] = {}
+            for tid, tr in sorted(self.active_tracks.items()):
+                snap[str(tid)] = tr.get_prototype_summary("active")
+            # Bổ sung thêm các track lost mới nhất (sắp theo lost_elapsed_sec tăng dần)
+            lost_sorted = sorted(self.lost_tracks.items(), key=lambda kv: kv[1].lost_elapsed_sec)
+            for tid, tr in lost_sorted:
+                if len(snap) >= max_tracks:
+                    break
+                snap[str(tid)] = tr.get_prototype_summary("lost")
+            return snap
 
     def reset(self):
         """Khởi động lại toàn bộ ngân hàng bộ nhớ cho video mới (bắt đầu ID từ 1)."""
-        self.next_canonical_id = 1
-        self.id_remap_table.clear()
-        self.active_tracks.clear()
-        self.lost_tracks.clear()
-        self.reacquired_events.clear()
-        self.last_frame_events.clear()
-        self.total_reacquired_count = 0
-        self.total_extractions_performed = 0
-        self.total_extractions_skipped = 0
-        self.total_remap_changes = 0
-        self.locked_target_id = None
+        with self._lock:
+            self.next_canonical_id = 1
+            self.id_remap_table.clear()
+            self.active_tracks.clear()
+            self.lost_tracks.clear()
+            self.reacquired_events.clear()
+            self.last_frame_events.clear()
+            self.total_reacquired_count = 0
+            self.total_extractions_performed = 0
+            self.total_extractions_skipped = 0
+            self.total_remap_changes = 0
+            self.total_ema_locked_frames = 0
+            self.ema_locked_this_frame = 0
+            self.locked_target_id = None
 
     def get_summary(self) -> Dict[str, Any]:
         """Tổng hợp thống kê hoạt động của bộ nhớ."""
-        total_ops = self.total_extractions_performed + self.total_extractions_skipped
-        skip_pct = (self.total_extractions_skipped / total_ops * 100.0) if total_ops > 0 else 0.0
-        total_protos = sum(len(t.prototypes) for t in self.active_tracks.values()) + sum(
-            len(t.prototypes) for t in self.lost_tracks.values()
-        )
-        return {
-            "total_reacquired": self.total_reacquired_count,
-            "total_remap_changes": self.total_remap_changes,
-            "active_tracks_count": len(self.active_tracks),
-            "lost_tracks_count": len(self.lost_tracks),
-            "total_prototypes": total_protos,
-            "unique_canonical_ids": len(self.active_tracks) + len(self.lost_tracks) + len(self.id_remap_table),
-            "extractions_performed": self.total_extractions_performed,
-            "extractions_skipped": self.total_extractions_skipped,
-            "extractions_skipped_percent": skip_pct,
-            "events": self.reacquired_events,
-        }
+        with self._lock:
+            total_ops = self.total_extractions_performed + self.total_extractions_skipped
+            skip_pct = (self.total_extractions_skipped / total_ops * 100.0) if total_ops > 0 else 0.0
+            total_protos = sum(len(t.prototypes) for t in self.active_tracks.values()) + sum(
+                len(t.prototypes) for t in self.lost_tracks.values()
+            )
+            return {
+                "total_reacquired": self.total_reacquired_count,
+                "total_remap_changes": self.total_remap_changes,
+                "active_tracks_count": len(self.active_tracks),
+                "lost_tracks_count": len(self.lost_tracks),
+                "total_prototypes": total_protos,
+                "unique_canonical_ids": max(0, self.next_canonical_id - 1),
+                "extractions_performed": self.total_extractions_performed,
+                "extractions_skipped": self.total_extractions_skipped,
+                "extractions_skipped_percent": skip_pct,
+                "events": list(self.reacquired_events),
+            }

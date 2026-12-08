@@ -12,6 +12,7 @@ Tích hợp trực tiếp lõi AI của dự án (YOLO26 Native NMS-Free + ByteT
 import argparse
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import queue
 import subprocess
@@ -75,24 +76,35 @@ class _AsyncVideoRecorder:
             maxsize=max(4, int(max_queue))
         )
         self._closed = False
+        self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
     def _loop(self):
-        while True:
-            item = self._q.get()
-            if item is None:
-                break
-            frame, ts = item
+        # Nguyên tắc đơn luồng sở hữu PyAV: chỉ gọi write() và release() bên trong luồng này
+        try:
+            while not self._stop.is_set() or not self._q.empty():
+                try:
+                    item = self._q.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                frame, ts = item
+                try:
+                    self._writer.write(frame, timestamp_sec=ts)
+                except Exception:
+                    logging.exception("Async H264 write error")
+        finally:
             try:
-                self._writer.write(frame, timestamp_sec=ts)
+                self._writer.release()
             except Exception:
-                logging.exception("Async H264 write error")
+                logging.exception("Async H264 release error")
 
-    def write(self, frame: np.ndarray, timestamp_sec: Optional[float] = None):
+    def write(self, frame: np.ndarray, timestamp_sec: Optional[float] = None, copy: bool = False):
         if self._closed:
             return
-        payload = (frame.copy(), timestamp_sec)
+        payload = (frame.copy() if copy else frame, timestamp_sec)
         try:
             self._q.put_nowait(payload)
         except queue.Full:
@@ -112,12 +124,89 @@ class _AsyncVideoRecorder:
         if self._closed:
             return
         self._closed = True
+        self._stop.set()
         try:
-            self._q.put(None, timeout=2.0)
+            self._q.put_nowait(None)
         except queue.Full:
-            pass
-        self._thread.join(timeout=5.0)
-        self._writer.release()
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                pass
+        self._thread.join(timeout=8.0)
+
+
+class _AsyncJpegEncoder:
+    """Nén MJPEG chuẩn HD (1280px, quality=82) trên luồng nền riêng (slot 1 phần tử mới nhất).
+    Giải phóng vòng lặp AI chính khỏi nút thắt nén JPEG (~5.9ms -> ~0.05ms) mà vẫn giữ độ nét triển lãm."""
+
+    def __init__(
+        self,
+        publish_fn: Any,
+        max_dim: int = 1280,
+        quality: int = 82,
+    ):
+        self._publish_fn = publish_fn
+        self.max_dim = int(max_dim)
+        self.quality = int(quality)
+        self._cond = threading.Condition()
+        self._pending: Optional[Tuple[np.ndarray, str, Dict[str, Any]]] = None
+        self._closed = False
+        self.last_encode_ms: float = 0.0
+        self.dropped_frames: int = 0
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def encode_frame(frame: np.ndarray, max_dim: int = 1280, quality: int = 82) -> bytes:
+        h, w = frame.shape[:2]
+        scale = min(1.0, max_dim / float(max(w, h)))
+        if scale < 1.0:
+            frame = cv2.resize(frame, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_LINEAR)
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        return buf.tobytes() if ok else b""
+
+    def submit(self, frame: np.ndarray, state: str = "live", updates: Optional[Dict[str, Any]] = None):
+        with self._cond:
+            if self._closed:
+                return
+            if self._pending is not None:
+                self.dropped_frames += 1
+            self._pending = (frame, state, updates or {})
+            self._cond.notify()
+
+    def _loop(self):
+        while True:
+            with self._cond:
+                while self._pending is None and not self._closed:
+                    self._cond.wait(timeout=0.5)
+                if self._closed and self._pending is None:
+                    break
+                item = self._pending
+                self._pending = None
+            if item is None:
+                continue
+            frame, state, updates = item
+            try:
+                t0 = time.perf_counter()
+                jpeg = self.encode_frame(frame, max_dim=self.max_dim, quality=self.quality)
+                self.last_encode_ms = (time.perf_counter() - t0) * 1000.0
+                if not self._closed:
+                    self._publish_fn(state, jpeg, updates)
+            except Exception:
+                logging.exception("Async JPEG encode error")
+
+    def close(self):
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._pending = None
+            self._cond.notify_all()
+        self._thread.join(timeout=2.0)
 
 
 class GCSPipelineWorker:
@@ -128,9 +217,13 @@ class GCSPipelineWorker:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._drone_lock = threading.Lock()
         self._frame_cond = threading.Condition()
         self._stop_event = threading.Event()
+        self._run_gen: int = 0
         self._thread: Optional[threading.Thread] = None
+        self._active_stream_clients: int = 0
 
         self._latest_jpeg: Optional[bytes] = None
         self._frame_seq: int = 0
@@ -178,58 +271,71 @@ class GCSPipelineWorker:
     # --- Quản lý Video & AI Pipeline ---
 
     def start_camera(self, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        self.stop_camera()
-        with self._lock:
-            merged = dict(self._config)
-            if cfg:
-                for k in ("source_type", "source", "model", "tracker", "use_memory", "record"):
-                    if k in cfg and cfg[k] is not None:
-                        merged[k] = cfg[k]
-            st = str(merged.get("source_type", "g3")).strip().lower()
-            src = str(merged.get("source", "")).strip()
-            if st == "g3":
-                src = "g3"
-            elif st == "camera" and not src:
-                src = "0"
-            elif st == "file" and not src:
-                vids = list_sample_videos()
-                src = vids[0] if vids else "data/gettyimages-2281108543-640_adpp.mp4"
-            merged["source_type"] = st
-            merged["source"] = src
-            self._config = merged
+        with self._lifecycle_lock:
+            self._stop_camera_locked()
+            with self._lock:
+                merged = dict(self._config)
+                if cfg:
+                    for k in ("source_type", "source", "model", "tracker", "use_memory", "record"):
+                        if k in cfg and cfg[k] is not None:
+                            merged[k] = cfg[k]
+                st = str(merged.get("source_type", "g3")).strip().lower()
+                src = str(merged.get("source", "")).strip()
+                if st == "g3":
+                    src = "g3"
+                elif st == "camera" and not src:
+                    src = "0"
+                elif st == "file" and not src:
+                    vids = list_sample_videos()
+                    src = vids[0] if vids else "data/gettyimages-2281108543-640_adpp.mp4"
+                merged["source_type"] = st
+                merged["source"] = src
+                self._config = merged
 
-            self._stop_event.clear()
-            self._latest_jpeg = None
-            self._last_detections = []
-            self._status.update({
-                "state": "starting",
-                "people": 0,
-                "fps": 0.0,
-                "inf_ms": 0.0,
-                "post_ms": 0.0,
-                "reid_count": 0,
-                "model": merged["model"],
-                "source_type": st,
-                "source": src,
-                "recording": bool(merged.get("record", False)),
-                "record_path": None,
-                "message": "",
-            })
-            self._thread = threading.Thread(target=self._run_loop, args=(dict(merged),), daemon=True)
-            self._thread.start()
-            return dict(self._status)
+                run_stop = threading.Event()
+                self._stop_event = run_stop
+                self._run_gen += 1
+                run_gen = self._run_gen
+                self._latest_jpeg = None
+                self._last_detections = []
+                self._status.update({
+                    "state": "starting",
+                    "people": 0,
+                    "fps": 0.0,
+                    "inf_ms": 0.0,
+                    "post_ms": 0.0,
+                    "reid_count": 0,
+                    "model": merged["model"],
+                    "source_type": st,
+                    "source": src,
+                    "recording": bool(merged.get("record", False)),
+                    "record_path": None,
+                    "message": "",
+                })
+                self._thread = threading.Thread(
+                    target=self._run_loop, args=(dict(merged), run_stop, run_gen), daemon=True
+                )
+                self._thread.start()
+                return dict(self._status)
 
     def stop_camera(self):
-        self._stop_event.set()
-        t = None
+        with self._lifecycle_lock:
+            self._stop_camera_locked()
+
+    def _stop_camera_locked(self):
         with self._lock:
+            ev = self._stop_event
             t = self._thread
+        ev.set()
+        with self._frame_cond:
+            self._frame_cond.notify_all()
         if t is not None and t.is_alive():
-            t.join(timeout=2.5)
+            t.join(timeout=4.0)
         with self._lock:
             self._thread = None
             self._tracker = None
             self._last_detections = []
+            link = self._drone_link
             self._status.update({
                 "state": "idle",
                 "people": 0,
@@ -237,13 +343,41 @@ class GCSPipelineWorker:
                 "recording": False,
                 "message": "",
             })
+        if link is not None:
+            try:
+                link.attach_memory_bank(None)
+            except Exception:
+                pass
         with self._frame_cond:
             self._latest_jpeg = None
             self._frame_cond.notify_all()
 
-    def _publish_frame(self, state: str, jpeg_bytes: Optional[bytes], updates: Dict[str, Any]):
+    def mjpeg_enter(self):
         with self._lock:
-            if self._stop_event.is_set():
+            self._active_stream_clients += 1
+
+    def mjpeg_exit(self):
+        with self._lock:
+            self._active_stream_clients = max(0, self._active_stream_clients - 1)
+
+    def is_live_or_busy(self) -> bool:
+        with self._lock:
+            st = self._status.get("state", "idle")
+            rec = bool(self._status.get("recording", False))
+            clients = self._active_stream_clients
+        return rec or clients > 0 or st in ("starting", "live", "hold", "minimized", "waiting")
+
+    def _publish_frame(
+        self,
+        state: str,
+        jpeg_bytes: Optional[bytes],
+        updates: Dict[str, Any],
+        run_gen: Optional[int] = None,
+        stop_event: Optional[threading.Event] = None,
+    ):
+        with self._lock:
+            ev = stop_event if stop_event is not None else self._stop_event
+            if ev.is_set() or (run_gen is not None and run_gen != self._run_gen):
                 return
             self._status["state"] = state
             self._status.update(updates)
@@ -254,13 +388,8 @@ class GCSPipelineWorker:
                 self._frame_cond.notify_all()
 
     @staticmethod
-    def _encode_jpeg(frame: np.ndarray, max_dim: int = 960, quality: int = 78) -> bytes:
-        h, w = frame.shape[:2]
-        scale = min(1.0, max_dim / float(max(w, h)))
-        if scale < 1.0:
-            frame = cv2.resize(frame, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_LINEAR)
-        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-        return buf.tobytes() if ok else b""
+    def _encode_jpeg(frame: np.ndarray, max_dim: int = 1280, quality: int = 82) -> bytes:
+        return _AsyncJpegEncoder.encode_frame(frame, max_dim=max_dim, quality=quality)
 
     def _draw_hold_banner(self, frame: np.ndarray, reason: str, elapsed_s: float) -> np.ndarray:
         overlay = (frame.astype(np.float32) * 0.65).astype(np.uint8)
@@ -275,9 +404,14 @@ class GCSPipelineWorker:
         )
         return overlay
 
-    def _run_loop(self, cfg: Dict[str, Any]):
+    def _run_loop(self, cfg: Dict[str, Any], stop_event: threading.Event, run_gen: int):
         receiver: Optional[BaseStreamReceiver] = None
-        writer: Optional[H264VideoWriter] = None
+        writer: Optional[_AsyncVideoRecorder] = None
+        jpeg_encoder: Optional[_AsyncJpegEncoder] = None
+
+        def _pub(state: str, jpeg_bytes: Optional[bytes], updates: Dict[str, Any]):
+            self._publish_frame(state, jpeg_bytes, updates, run_gen=run_gen, stop_event=stop_event)
+
         try:
             st = cfg["source_type"]
             src = cfg["source"]
@@ -288,9 +422,12 @@ class GCSPipelineWorker:
             if not receiver.open():
                 err_state = getattr(receiver, "status", "error")
                 if err_state in ("missing", "minimized", "dependencies", "closed"):
-                    self._publish_frame(err_state, None, {"message": f"Nguồn {st}: {err_state}"})
+                    _pub(err_state, None, {"message": f"Nguồn {st}: {err_state}"})
                 else:
-                    self._publish_frame("error", None, {"message": f"Không mở được nguồn {st}: {src}"})
+                    _pub("error", None, {"message": f"Không mở được nguồn {st}: {src}"})
+                return
+
+            if stop_event.is_set():
                 return
 
             detector = UAVDetector(model_path=cfg["model"], use_fp16=True)
@@ -312,82 +449,99 @@ class GCSPipelineWorker:
             )
 
             with self._lock:
+                if stop_event.is_set() or run_gen != self._run_gen:
+                    return
                 self._tracker = tracker
-                if self._drone_link is not None and tracker.memory_bank is not None:
+                if self._drone_link is not None:
                     self._drone_link.attach_memory_bank(tracker.memory_bank)
 
             record_path = None
             ts_tag = time.strftime("%Y%m%d_%H%M%S")
             session_tag = f"{detector.model_name}_{st}_{ts_tag}"
-            if cfg.get("record"):
+            want_record = bool(cfg.get("record"))
+            if want_record:
                 videos_dir = ROOT / DEFAULT_OUTPUT_DIR
                 videos_dir.mkdir(parents=True, exist_ok=True)
                 record_path = str(videos_dir / f"gcs_{session_tag}.mp4")
-                rec_fps = min(receiver.fps or 30.0, 30.0) if receiver.is_live else min(receiver.fps or 60.0, 60.0)
-                writer = _AsyncVideoRecorder(
-                    record_path,
-                    fps=rec_fps,
-                    width=receiver.width,
-                    height=receiver.height,
-                    crf=18,
-                    use_wall_clock=bool(receiver.is_live),
-                )
 
             with self._lock:
                 sink = self._telemetry_sink
             if sink is not None:
                 sink.start_session(session_tag, model=detector.model_name, source_type=st, record_path=record_path)
 
+            jpeg_encoder = _AsyncJpegEncoder(_pub, max_dim=1280, quality=82)
+
             last_valid_frame: Optional[np.ndarray] = None
+            prev_fg_boxes: List[Tuple[float, float, float, float]] = []
             lost_start: Optional[float] = None
             prev_frame_ts: Optional[float] = None
             frame_idx = 0
-            unique_ids = set()
+            unique_ids: set = set()
             total_reid = 0
             fps_ema = 0.0
 
-            while not self._stop_event.is_set():
+            while not stop_event.is_set():
                 t0 = time.perf_counter()
                 ok, frame = receiver.read()
 
                 if not ok or frame is None:
                     if not receiver.is_live:
-                        # Video file: tự động quay vòng mượt phục vụ demo/triển lãm trên Web App
+                        # Video file: tự động quay vòng mượt & reset bộ lọc để không sinh spike/ID giả
                         if hasattr(receiver, "cap") and receiver.cap is not None:
                             receiver.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                             ok2, frame2 = receiver.read()
                             if ok2 and frame2 is not None:
                                 frame = frame2
+                                motion_est.reset()
+                                stabilizer.reset()
+                                tracker.reset()
+                                visualizer.reset()
+                                prev_fg_boxes = []
+                                prev_frame_ts = None
                             else:
                                 break
                         else:
                             break
                     else:
-                        # Luồng live (G3 / RTSP / Camera): Frame Hold + giữ nguyên Memory Bank
+                        # Luồng live (G3 / RTSP / Camera): Frame Hold bất tử — KHÔNG tự thoát khi G3 tạm đóng/mất!
                         g3_status = getattr(receiver, "status", "waiting")
-                        if g3_status in ("closed", "missing"):
-                            self._publish_frame(g3_status, None, {"message": f"G3: {g3_status}"})
-                            if g3_status == "closed":
-                                return
                         if lost_start is None:
                             lost_start = time.perf_counter()
                         elapsed_lost = time.perf_counter() - lost_start
-                        hold_jpeg = None
                         if last_valid_frame is not None:
-                            # Tầng 1 (0..1.5s): Silent Frame Hold (kiểu WebRTC Error Concealment)
-                            # giữ nguyên khung hình hợp lệ gần nhất, KHÔNG chớp banner hay ẩn video!
-                            if elapsed_lost < 1.5 and g3_status != "minimized":
-                                hold_jpeg = self._encode_jpeg(last_valid_frame)
+                            if elapsed_lost < 1.5 and g3_status not in ("minimized", "closed", "missing"):
                                 pub_state = "live"
+                                hold_img = last_valid_frame
                             else:
-                                banner_txt = "G3 MINIMIZED" if g3_status == "minimized" else "SIGNAL HOLD - RECONNECTING"
-                                hold_jpeg = self._encode_jpeg(self._draw_hold_banner(last_valid_frame, banner_txt, elapsed_lost))
-                                pub_state = "minimized" if g3_status == "minimized" else "hold"
+                                if g3_status == "minimized":
+                                    banner_txt = "G3 MINIMIZED"
+                                    pub_state = "minimized"
+                                elif g3_status in ("closed", "missing"):
+                                    banner_txt = "G3 RECONNECTING..."
+                                    pub_state = "hold"
+                                else:
+                                    banner_txt = "SIGNAL HOLD - RECONNECTING"
+                                    pub_state = "hold"
+                                hold_img = self._draw_hold_banner(last_valid_frame, banner_txt, elapsed_lost)
+                            # Đi qua duy nhất jpeg_encoder để không bao giờ bị frame cũ ghi đè banner Hold
+                            jpeg_encoder.submit(hold_img, pub_state, {"message": f"Frame Hold ({elapsed_lost:.1f}s)"})
                         else:
-                            pub_state = g3_status if g3_status in ("minimized", "missing") else "waiting"
-                        self._publish_frame(pub_state, hold_jpeg, {"message": f"Frame Hold ({elapsed_lost:.1f}s)"})
-                        self._stop_event.wait(0.06)
+                            pub_state = g3_status if g3_status in ("minimized", "missing", "closed") else "waiting"
+                            _pub(pub_state, None, {"message": f"Đang chờ tín hiệu ({elapsed_lost:.1f}s)..."})
+                        stop_event.wait(0.06)
                         continue
+
+                # Khởi tạo trễ _AsyncVideoRecorder ở frame hợp lệ đầu tiên để khớp 100% kích thước thật
+                if want_record and writer is None and record_path is not None:
+                    rec_fps = min(receiver.fps or 30.0, 30.0) if receiver.is_live else min(receiver.fps or 60.0, 60.0)
+                    writer = _AsyncVideoRecorder(
+                        record_path,
+                        fps=rec_fps,
+                        width=frame.shape[1],
+                        height=frame.shape[0],
+                        crf=18,
+                        use_wall_clock=bool(receiver.is_live),
+                    )
 
                 if lost_start is not None and (time.perf_counter() - lost_start) > 0.5:
                     prev_frame_ts = None
@@ -402,7 +556,7 @@ class GCSPipelineWorker:
 
                 frame_idx += 1
                 t_gme0 = time.perf_counter()
-                cam_dx, cam_dy, cam_resp = motion_est.estimate(frame)
+                cam_dx, cam_dy, cam_resp = motion_est.estimate(frame, fg_boxes=prev_fg_boxes)
                 gme_ms = (time.perf_counter() - t_gme0) * 1000.0
 
                 t_trk0 = time.perf_counter()
@@ -448,12 +602,15 @@ class GCSPipelineWorker:
 
                 detections_meta: List[Dict[str, Any]] = []
                 active_ids: List[int] = []
+                prev_fg_boxes = []
                 locked_bbox = None
 
                 for sd in stabilized:
                     tid = int(sd["track_id"])
                     b = tuple(int(round(v)) for v in sd["bbox"])
                     detections_meta.append({"track_id": tid, "bbox": b, "conf": float(sd["conf"])})
+                    if not sd.get("is_forward_fill", False):
+                        prev_fg_boxes.append(tuple(float(v) for v in sd["bbox"]))
                     active_ids.append(tid)
                     unique_ids.add(tid)
                     if locked_id is not None and tid == locked_id:
@@ -470,10 +627,9 @@ class GCSPipelineWorker:
                     locked_id = fsm_info["locked_target_id"]
                     center_offset = fsm_info["center_offset"]
 
-                # Vẽ BBox đã lọc mượt (Vàng / Vàng Hold / Xanh Re-ID / Đỏ + tâm ngắm Target Lock) + HUD
-                rendered = frame.copy()
+                # Vẽ trực tiếp lên frame mới đọc (zero-copy: rendered bất biến sau bước draw_hud)
                 rendered, _ = visualizer.draw_stabilized_tracks(
-                    rendered, stabilized, reacquired_ids=reacq_ids, locked_id=locked_id
+                    frame, stabilized, reacquired_ids=reacq_ids, locked_id=locked_id
                 )
                 dt = max(1e-4, time.perf_counter() - t0)
                 inst_fps = 1.0 / dt
@@ -492,12 +648,32 @@ class GCSPipelineWorker:
                     locked_id=locked_id,
                 )
 
+                rendered.flags.writeable = False
                 last_valid_frame = rendered
                 if writer is not None:
                     writer.write(rendered, timestamp_sec=frame_ts)
 
+                status_updates = {
+                    "people": len(active_ids),
+                    "fps": round(fps_ema, 1),
+                    "inf_ms": round(inf_ms, 2),
+                    "post_ms": round(post_ms, 2),
+                    "reid_count": total_reid,
+                    "model": detector.model_name,
+                    "backend": detector.backend_label,
+                    "frame_w": frame.shape[1],
+                    "frame_h": frame.shape[0],
+                    "locked_id": locked_id,
+                    "fsm_state": fsm_state,
+                    "center_offset": center_offset,
+                    "recording": writer is not None,
+                    "record_path": record_path,
+                    "message": "",
+                }
+                _pub("live", None, status_updates)
+
                 t_enc0 = time.perf_counter()
-                jpeg = self._encode_jpeg(rendered)
+                jpeg_encoder.submit(rendered, "live", {})
                 encode_ms = (time.perf_counter() - t_enc0) * 1000.0
                 with self._lock:
                     self._last_detections = detections_meta
@@ -508,7 +684,7 @@ class GCSPipelineWorker:
                     mem_evs = getattr(res, "memory_events", None)
                     proto_snap = mb.get_prototype_bank_snapshot() if (mb is not None and hasattr(mb, "get_prototype_bank_snapshot")) else None
                     proto_total = sum(v.get("count", 0) for v in proto_snap.values()) if isinstance(proto_snap, dict) else 0
-                    ema_locked_this = sum(1 for e in (mem_evs or []) if e.get("type") == "EMA_LOCKED")
+                    ema_locked_this = int(getattr(mb, "ema_locked_this_frame", 0)) if mb is not None else 0
                     sink.record_frame(
                         frame_idx,
                         raw_detections,
@@ -549,38 +725,31 @@ class GCSPipelineWorker:
                         prototype_bank=proto_snap,
                     )
 
-                self._publish_frame("live", jpeg, {
-                    "people": len(active_ids),
-                    "fps": round(fps_ema, 1),
-                    "inf_ms": round(inf_ms, 2),
-                    "post_ms": round(post_ms, 2),
-                    "reid_count": total_reid,
-                    "model": detector.model_name,
-                    "backend": detector.backend_label,
-                    "frame_w": frame.shape[1],
-                    "frame_h": frame.shape[0],
-                    "locked_id": locked_id,
-                    "fsm_state": fsm_state,
-                    "center_offset": center_offset,
-                    "recording": writer is not None,
-                    "record_path": record_path,
-                    "message": "",
-                })
-
                 # Điều tiết nhẹ tốc độ file mẫu lên tới 60 FPS
                 if not receiver.is_live:
                     target_dt = 1.0 / min(receiver.fps or 60.0, 60.0)
                     remain = target_dt - (time.perf_counter() - t0)
                     if remain > 0:
-                        self._stop_event.wait(min(remain, 0.02))
+                        stop_event.wait(min(remain, 0.02))
 
         except ImportError:
             logging.exception("Missing dependency in GCSPipelineWorker")
-            self._publish_frame("dependencies", None, {"message": "Thiếu thư viện phụ thuộc (windows-capture/ultralytics)."})
+            _pub("dependencies", None, {"message": "Thiếu thư viện phụ thuộc (windows-capture/ultralytics)."})
         except Exception as e:
             logging.exception("GCSPipelineWorker error")
-            self._publish_frame("error", None, {"message": str(e)})
+            _pub("error", None, {"message": str(e)})
         finally:
+            # Ưu tiên giải phóng phần cứng thu (Webcam/G3/RTSP) ĐẦU TIÊN để phiên mới không bị xung đột
+            if receiver is not None:
+                try:
+                    receiver.release()
+                except Exception:
+                    pass
+            if jpeg_encoder is not None:
+                try:
+                    jpeg_encoder.close()
+                except Exception:
+                    pass
             if writer is not None:
                 try:
                     writer.release()
@@ -588,13 +757,9 @@ class GCSPipelineWorker:
                     pass
             with self._lock:
                 sink = self._telemetry_sink
-            if sink is not None:
+                is_current = (run_gen == self._run_gen)
+            if sink is not None and is_current:
                 sink.on_session_end(auto_export=(writer is not None))
-            if receiver is not None:
-                try:
-                    receiver.release()
-                except Exception:
-                    pass
 
     def get_camera_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -615,17 +780,18 @@ class GCSPipelineWorker:
     # --- Quản lý Kênh Tín hiệu C2 & Click-to-Lock ---
 
     def connect_drone(self, mode: str = "mock", host: str = "192.168.4.1", port: int = 14555) -> Dict[str, Any]:
-        self.disconnect_drone()
-        with self._lock:
-            mem = self._tracker.memory_bank if self._tracker is not None else None
-        link = DroneLinkFactory.create(mode=mode, host=host, port=port, memory_bank=mem)
-        res = link.connect()
-        with self._lock:
-            self._drone_link = link if res.get("connected") else None
-            self._status["locked_id"] = None
-            self._status["fsm_state"] = link.fsm_state if res.get("connected") else DroneFlightState.SEARCH_ALL_IDS.value
-        res["status"] = link.get_status()
-        return res
+        with self._drone_lock:
+            self.disconnect_drone()
+            with self._lock:
+                mem = self._tracker.memory_bank if self._tracker is not None else None
+            link = DroneLinkFactory.create(mode=mode, host=host, port=port, memory_bank=mem)
+            res = link.connect()
+            with self._lock:
+                self._drone_link = link if res.get("connected") else None
+                self._status["locked_id"] = None
+                self._status["fsm_state"] = link.fsm_state if res.get("connected") else DroneFlightState.SEARCH_ALL_IDS.value
+            res["status"] = link.get_status()
+            return res
 
     def disconnect_drone(self) -> Dict[str, Any]:
         with self._lock:
@@ -761,6 +927,8 @@ def list_sample_videos() -> List[str]:
 class GCSRequestHandler(BaseHTTPRequestHandler):
     """HTTP Request Handler phục vụ Web UI, REST API và luồng MJPEG real-time."""
 
+    timeout = 5.0
+
     def _send_security_headers(self):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -785,7 +953,10 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
         self.reply(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
     def _read_json_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except (ValueError, TypeError):
+            return {}
         if length <= 0 or length > 65536:
             return {}
         raw = self.rfile.read(length)
@@ -801,12 +972,15 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
         self._send_security_headers()
         self.end_headers()
         worker: GCSPipelineWorker = self.server.worker
+        worker.mjpeg_enter()
         last_seq = -1
         try:
             while not self.server.shutdown_flag.is_set():
+                self.server.last_client = time.monotonic()
                 seq, jpeg = worker.wait_next_frame(last_seq, timeout=1.0)
                 if jpeg is None:
-                    if worker.get_camera_status()["state"] == "idle":
+                    cur_state = worker.get_camera_status()["state"]
+                    if cur_state in ("idle", "error", "dependencies"):
                         break
                     continue
                 if seq == last_seq:
@@ -821,6 +995,8 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
+        finally:
+            worker.mjpeg_exit()
 
     def do_GET(self):
         if self.headers.get("Host") != self.server.host:
@@ -840,8 +1016,10 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/videos":
             self.reply_json(200, {"videos": list_sample_videos()})
         elif path == "/api/camera":
+            self.server.last_client = time.monotonic()
             self.reply_json(200, worker.get_camera_status())
         elif path == "/api/frame":
+            self.server.last_client = time.monotonic()
             photo = worker.get_latest_frame()
             self.reply(200, photo, "image/jpeg") if photo else self.reply(204)
         elif path == "/api/stream":
@@ -873,13 +1051,14 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
                 self.reply(404)
 
     def do_POST(self):
-        body = self._read_json_body()
         if (
             self.headers.get("Host") != self.server.host
             or self.headers.get("Origin") != self.server.url
         ):
             self.reply(403)
             return
+        body = self._read_json_body()
+        self.server.last_client = time.monotonic()
 
         path = self.path.split("?", 1)[0]
         worker: GCSPipelineWorker = self.server.worker
@@ -891,10 +1070,15 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
             worker.stop_camera()
             self.reply(204)
         elif path == "/api/drone/connect":
+            try:
+                port_val = int(body.get("port", 14555))
+            except (ValueError, TypeError):
+                self.reply_json(400, {"error": "invalid_port"})
+                return
             res = worker.connect_drone(
                 mode=str(body.get("mode", "mock")),
                 host=str(body.get("host", "192.168.4.1")),
-                port=int(body.get("port", 14555)),
+                port=port_val,
             )
             self.reply_json(200, res)
         elif path == "/api/drone/disconnect":
@@ -904,18 +1088,22 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
             res = worker.ping_drone()
             self.reply_json(200, res)
         elif path == "/api/drone/scan":
-            port = int(body.get("port", 14555))
-            timeout_sec = min(3.0, max(0.3, float(body.get("timeout", 1.2))))
+            try:
+                port = int(body.get("port", 14555))
+                timeout_sec = min(3.0, max(0.3, float(body.get("timeout", 1.2))))
+            except (ValueError, TypeError):
+                self.reply_json(400, {"error": "invalid_scan_params"})
+                return
             include_wifi = bool(body.get("include_wifi", True))
-            udp_out: List[Dict[str, Any]] = []
-            wifi_out: Dict[str, Any] = {"supported": False, "current_ssid": "", "networks": [], "message": ""}
+            udp_box: List[List[Dict[str, Any]]] = [[]]
+            wifi_box: List[Dict[str, Any]] = [{"supported": False, "current_ssid": "", "networks": [], "message": ""}]
 
             def _run_udp():
-                udp_out.extend(discover_udp_drones(port=port, timeout_sec=timeout_sec))
+                udp_box[0] = discover_udp_drones(port=port, timeout_sec=timeout_sec)
 
             def _run_wifi():
                 if include_wifi:
-                    wifi_out.update(scan_wifi_networks())
+                    wifi_box[0] = scan_wifi_networks()
 
             t1 = threading.Thread(target=_run_udp, daemon=True)
             t2 = threading.Thread(target=_run_wifi, daemon=True)
@@ -923,12 +1111,14 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
             t2.start()
             t1.join(timeout=timeout_sec + 1.5)
             t2.join(timeout=5.0)
+            udp_res = udp_box[0]
+            wifi_res = wifi_box[0]
             self.reply_json(200, {
-                "udp_devices": udp_out,
-                "wifi_networks": wifi_out.get("networks", []),
-                "current_ssid": wifi_out.get("current_ssid", ""),
-                "wifi_supported": wifi_out.get("supported", False),
-                "wifi_message": wifi_out.get("message", ""),
+                "udp_devices": udp_res,
+                "wifi_networks": wifi_res.get("networks", []),
+                "current_ssid": wifi_res.get("current_ssid", ""),
+                "wifi_supported": wifi_res.get("supported", False),
+                "wifi_message": wifi_res.get("message", ""),
             })
         elif path == "/api/drone/wifi/connect":
             res = connect_wifi_ssid(
@@ -978,7 +1168,12 @@ def create_dashboard_server(port: int = 8766) -> ThreadingHTTPServer:
 
 
 def _close_when_idle(server: ThreadingHTTPServer, idle_timeout_sec: float = 90.0):
-    while not server.shutdown_flag.is_set() and (time.monotonic() - server.last_client < idle_timeout_sec):
+    while not server.shutdown_flag.is_set():
+        # Tuyệt đối KHÔNG tự tắt server khi AI đang live/hold, đang ghi video hoặc còn luồng MJPEG đang xem
+        if server.worker.is_live_or_busy():
+            server.last_client = time.monotonic()
+        elif (time.monotonic() - server.last_client) >= idle_timeout_sec:
+            break
         server.shutdown_flag.wait(10.0)
     if not server.shutdown_flag.is_set():
         server.shutdown_flag.set()
@@ -994,7 +1189,10 @@ def main():
 
     RUNTIME_DIR.mkdir(exist_ok=True)
     (ROOT / DEFAULT_OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(filename=RUNTIME_DIR / "dashboard.log", level=logging.WARNING, encoding="utf-8")
+    logging.basicConfig(
+        handlers=[RotatingFileHandler(RUNTIME_DIR / "dashboard.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")],
+        level=logging.WARNING,
+    )
 
     host = f"127.0.0.1:{args.port}"
     url = f"http://{host}"

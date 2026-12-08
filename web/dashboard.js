@@ -6,7 +6,7 @@ const copy = {
     scenario:'Kịch bản mô phỏng', heading:'Cứu hộ vùng ngập lụt', planning:'Lập kế hoạch tìm kiếm', liveContext:'Vị trí trạm mặt đất & luồng AI Drone',
     play:'Chạy mô phỏng', pause:'Tạm dừng', resume:'Tiếp tục', replay:'Chạy lại',
     locate:'Vị trí hiện tại', missionMap:'Bản đồ nhiệm vụ', mapSettings:'Cài đặt bản đồ', droneConnBtn:'Kết nối Drone', videoAiBtn:'Video & AI',
-    pan:'Di chuyển', waypoints:'Điểm lộ trình', area:'Vùng tìm kiếm', undo:'Hoàn tác', save:'Lưu tuyến', load:'Tải tuyến',
+    pan:'Di chuyển', waypoints:'Điểm lộ trình', area:'Vùng tìm kiếm', undo:'Hoàn tác', save:'Lưu tuyến', load:'Tải tuyến', mapTools:'Công cụ bản đồ',
     zoomIn:'Phóng to', zoomOut:'Thu nhỏ', flown:'Đường đã quét', planned:'Tuyến dự kiến', searchArea:'Vùng tìm kiếm',
     seek:'Thời gian mô phỏng', droneCamera:'Góc nhìn từ trên cao', liveCamera:'Video AI trực tiếp', g3Title:'Goggles 3',
     capture:'Kết nối hình ảnh', stopCamera:'Dừng', cameraNote:'Phát hiện người hiển thị trực tiếp. Click vào người để khóa mục tiêu.',
@@ -55,7 +55,7 @@ const copy = {
     scenario:'Simulated scenario', heading:'Flood response', planning:'Search planning', liveContext:'Computer location and G3 video',
     play:'Start demo', pause:'Pause', resume:'Resume', replay:'Replay demo',
     locate:'Current location', missionMap:'Mission map', mapSettings:'Map settings', droneConnBtn:'Connect Drone', videoAiBtn:'Video & AI',
-    pan:'Pan', waypoints:'Waypoints', area:'Survey area', undo:'Undo', save:'Save route', load:'Load route',
+    pan:'Pan', waypoints:'Waypoints', area:'Survey area', undo:'Undo', save:'Save route', load:'Load route', mapTools:'Map tools',
     zoomIn:'Zoom in', zoomOut:'Zoom out', flown:'Surveyed track', planned:'Planned route', searchArea:'Survey area',
     seek:'Demo time', droneCamera:'Aerial view', liveCamera:'Live camera', g3Title:'Goggles 3',
     capture:'Connect G3 video', stopCamera:'Stop', cameraNote:'Person detections appear on the video. Click a person to lock target.',
@@ -104,7 +104,7 @@ const copy = {
     scenario:'Simulovaný scénář', heading:'Záchrana při povodních', planning:'Plánování průzkumu', liveContext:'Poloha počítače a obraz G3',
     play:'Spustit ukázku', pause:'Pozastavit', resume:'Pokračovat', replay:'Přehrát znovu',
     locate:'Aktuální poloha', missionMap:'Mapa mise', mapSettings:'Nastavení mapy', droneConnBtn:'Připojit dron', videoAiBtn:'Video & AI',
-    pan:'Posun', waypoints:'Body trasy', area:'Oblast průzkumu', undo:'Zpět', save:'Uložit trasu', load:'Načíst trasu',
+    pan:'Posun', waypoints:'Body trasy', area:'Oblast průzkumu', undo:'Zpět', save:'Uložit trasu', load:'Načíst trasu', mapTools:'Nástroje mapy',
     zoomIn:'Přiblížit', zoomOut:'Oddálit', flown:'Prohledaná trasa', planned:'Plánovaná trasa', searchArea:'Oblast průzkumu',
     seek:'Čas ukázky', droneCamera:'Letecký pohled', liveCamera:'Živý obraz', g3Title:'Goggles 3',
     capture:'Připojit obraz G3', stopCamera:'Zastavit', cameraNote:'Detekce osob se zobrazuje v obrazu. Kliknutím osobu uzamknete.',
@@ -373,6 +373,10 @@ function refresh() {
 
 function setMode(next) {
   if (mode === next) return;
+  if (next === 'demo' && ['starting', 'live', 'hold', 'minimized'].includes(cameraState)) {
+    const ok = window.confirm('Luồng AI đang chạy trực tiếp. Bạn có chắc muốn dừng để chuyển sang Mô phỏng?');
+    if (!ok) return;
+  }
   mode = next;
   playing = false;
   gesture = null;
@@ -569,6 +573,11 @@ function renderTiles() {
           if(!onlineReported && mode==='live' && basemaps[basemap]===provider && tile.isConnected) {
             $('notice').textContent=t('tilesUnavailable');
             onlineReported=true;
+            // Tự động chuyển sang nền Offline Grid để không spam lỗi mạng khi nối Wi-Fi Drone AP
+            basemap='grid';
+            if($('basemap')) $('basemap').value='grid';
+            clearTiles();
+            drawLive();
           }
         },{once:true});
         tile.src=provider.tile(tileZoom,(x%count+count)%count,y);
@@ -724,9 +733,18 @@ function locate() {
   },{enableHighAccuracy:true,maximumAge:0,timeout:12000});
 }
 
+function setToolsMenuOpen(open) {
+  const dd=$('toolsDropdown'), btn=$('toolsMenuBtn');
+  if(!dd||!btn) return;
+  dd.hidden=!open;
+  btn.setAttribute('aria-expanded',String(Boolean(open)));
+}
 function setTool(value) {
   tool=value; map.parentElement.dataset.tool=value;
   ['pan','waypoints','area'].forEach(id=>$(id).setAttribute('aria-pressed',String(id===tool)));
+  const btn=$('toolsMenuBtn');
+  if(btn) btn.dataset.activeTool=String(tool!=='pan');
+  setToolsMenuOpen(false);
   refresh();
 }
 function snapshot() { return {route:route.map(p=>({...p})),survey:survey?.map(p=>({...p}))??null}; }
@@ -888,37 +906,102 @@ function buildSourcePayload() {
   };
 }
 
+let streamErrorCount = 0;
+let streamFallbackMode = false;
+let streamReconnectTimer = null;
+let dronePollInFlight = false;
+
+async function fetchWithTimeout(url, opts = {}, timeoutMs = 2500) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, Object.assign({}, opts, {signal: ctrl.signal}));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function attachMjpegStream(generation) {
+  const img = $('video');
+  streamActive = true;
+  streamFallbackMode = false;
+  img.src = '/api/stream?g=' + generation + '&t=' + Date.now();
+}
+
+$('video').addEventListener('load', () => {
+  if (streamActive) streamErrorCount = 0;
+});
+
+$('video').addEventListener('error', () => {
+  if (!streamActive || mode !== 'live') return;
+  if (!['live', 'hold', 'minimized'].includes(cameraState)) return;
+  streamErrorCount += 1;
+  const gen = cameraGeneration;
+  if (streamErrorCount >= 3) {
+    streamFallbackMode = true;
+    return;
+  }
+  if (streamReconnectTimer) clearTimeout(streamReconnectTimer);
+  streamReconnectTimer = setTimeout(() => {
+    if (gen !== cameraGeneration || mode !== 'live' || !streamActive) return;
+    const img = $('video');
+    img.src = '';
+    img.src = '/api/stream?g=' + gen + '&r=' + streamErrorCount + '&t=' + Date.now();
+  }, 500 * streamErrorCount);
+});
+
 async function startCamera() {
   const generation = ++cameraGeneration;
   if (location.protocol === 'file:') { cameraState = 'localOnly'; updateCamera(); return; }
   cameraState = 'starting';
   streamActive = false;
+  streamErrorCount = 0;
+  streamFallbackMode = false;
   updateCamera();
   try {
-    const response = await fetch('/api/camera/start', {
+    const response = await fetchWithTimeout('/api/camera/start', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(buildSourcePayload())
-    });
+    }, 6000);
     if (!response.ok) throw Error('start');
+    let pollErrors = 0;
     while (generation === cameraGeneration && mode === 'live') {
-      const packet = await (await fetch('/api/camera')).json();
-      if (generation !== cameraGeneration) return;
-      cameraState = packet.state || 'idle';
-      peopleCount = packet.people || 0;
-      liveFps = packet.fps || 0;
-      if (packet.drone) {
-        droneStatus = packet.drone;
-        if (droneStatus.drone_gps) ingestDroneGps(droneStatus.drone_gps);
-        renderDroneStatus();
+      try {
+        const res = await fetchWithTimeout('/api/camera', {}, 2500);
+        if (!res.ok) throw Error('poll');
+        const packet = await res.json();
+        pollErrors = 0;
+        if (generation !== cameraGeneration) return;
+        cameraState = packet.state || 'idle';
+        peopleCount = packet.people || 0;
+        liveFps = packet.fps || 0;
+        if (packet.drone) {
+          droneStatus = packet.drone;
+          if (droneStatus.drone_gps) ingestDroneGps(droneStatus.drone_gps);
+          renderDroneStatus();
+        }
+        if (['live', 'hold', 'minimized'].includes(cameraState)) {
+          if (!streamActive) {
+            attachMjpegStream(generation);
+          } else if (streamFallbackMode) {
+            $('video').src = '/api/frame?t=' + Date.now();
+          }
+        }
+        updateCamera();
+        if (!['starting','live','hold','waiting','minimized','closed','missing'].includes(cameraState)) return;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      } catch {
+        if (generation !== cameraGeneration) return;
+        pollErrors += 1;
+        // Chịu lỗi mạng tạm thời tới 12 nhịp (~10s) thay vì giết phiên live sau 1 glitch
+        if (pollErrors >= 12) {
+          cameraState = 'error';
+          updateCamera();
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.min(1500, 250 * pollErrors)));
       }
-      if ((cameraState === 'live' || cameraState === 'hold') && !streamActive) {
-        streamActive = true;
-        $('video').src = '/api/stream?g=' + generation + '&t=' + Date.now();
-      }
-      updateCamera();
-      if (!['starting','live','hold','waiting','minimized'].includes(cameraState)) return;
-      await new Promise(resolve => setTimeout(resolve, 250));
     }
   } catch {
     if (generation === cameraGeneration) { cameraState = 'error'; updateCamera(); }
@@ -932,7 +1015,12 @@ function stopCamera() {
   peopleCount = 0;
   liveFps = 0;
   streamActive = false;
-  $('video').removeAttribute('src');
+  streamFallbackMode = false;
+  streamErrorCount = 0;
+  if (streamReconnectTimer) { clearTimeout(streamReconnectTimer); streamReconnectTimer = null; }
+  const img = $('video');
+  img.src = '';
+  img.removeAttribute('src');
   if (running && location.protocol !== 'file:') {
     fetch('/api/camera/stop', {method: 'POST', keepalive: true}).catch(() => {});
   }
@@ -980,18 +1068,21 @@ function renderDroneStatus() {
 }
 
 async function pollDroneStatus() {
-  if (location.protocol === 'file:' || mode !== 'live') return;
+  if (location.protocol === 'file:' || mode !== 'live' || dronePollInFlight) return;
+  dronePollInFlight = true;
   try {
     const anchor = position ?? (centered ? unproject(center) : null);
     const q = anchor ? ('?lat=' + anchor.lat.toFixed(6) + '&lon=' + anchor.lon.toFixed(6)) : '';
-    const r = await fetch('/api/drone/status' + q);
+    const r = await fetchWithTimeout('/api/drone/status' + q, {}, 2000);
     if (r.ok) {
       droneStatus = await r.json();
       if (droneStatus.drone_gps) ingestDroneGps(droneStatus.drone_gps);
       renderDroneStatus();
       updateCamera();
     }
-  } catch {}
+  } catch {} finally {
+    dronePollInFlight = false;
+  }
 }
 
 async function connectDrone() {
@@ -1317,9 +1408,22 @@ $('basemap').onchange=ev=>{
   refresh();
 };
 for(const id of ['pan','waypoints','area']) $(id).onclick=()=>setTool(id);
-$('undo').onclick=()=>{const state=undo.pop();if(state){route=state.route;survey=state.survey;refresh();}};
-$('save').onclick=saveRoute;
-$('load').onchange=ev=>{loadRoute(ev.target.files[0]);ev.target.value='';};
+$('undo').onclick=()=>{const state=undo.pop();if(state){route=state.route;survey=state.survey;refresh();}setToolsMenuOpen(false);};
+$('save').onclick=()=>{saveRoute();setToolsMenuOpen(false);};
+$('load').onchange=ev=>{loadRoute(ev.target.files[0]);ev.target.value='';setToolsMenuOpen(false);};
+if($('toolsMenuBtn')) {
+  $('toolsMenuBtn').onclick=ev=>{
+    ev.stopPropagation();
+    setToolsMenuOpen($('toolsDropdown').hidden);
+  };
+  document.addEventListener('click',ev=>{
+    const wrap=$('tools');
+    if(wrap && !$('toolsDropdown').hidden && !wrap.contains(ev.target)) setToolsMenuOpen(false);
+  });
+  document.addEventListener('keydown',ev=>{
+    if(ev.key==='Escape' && $('toolsDropdown') && !$('toolsDropdown').hidden) setToolsMenuOpen(false);
+  });
+}
 $('mapSettings').onclick=()=>{
   $('lat').value='';$('lon').value='';
   $('settingsError').textContent='';
@@ -1439,7 +1543,18 @@ splitHandle.addEventListener('keydown', ev => {
   else if (ev.key === 'Home') { ev.preventDefault(); applySplit(DEFAULT_SPLIT, true); }
 });
 
-window.addEventListener('pagehide',()=>{stopLocation();stopCamera();});
+window.addEventListener('beforeunload', ev => {
+  if (['live', 'hold', 'minimized'].includes(cameraState) && $('recordVideo') && $('recordVideo').checked) {
+    ev.preventDefault();
+    ev.returnValue = '';
+  }
+});
+window.addEventListener('pagehide',()=>{
+  stopLocation();
+  if (!($('recordVideo') && $('recordVideo').checked && ['live', 'hold', 'minimized'].includes(cameraState))) {
+    stopCamera();
+  }
+});
 if(location.protocol!=='file:') {
   const pulse=()=>fetch('/api/pulse').catch(()=>{});
   pulse();setInterval(pulse,15000);
