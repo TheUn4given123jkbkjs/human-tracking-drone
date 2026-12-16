@@ -84,40 +84,177 @@ class StreamReceiverFactory:
 
 @StreamReceiverFactory.register("camera")
 class CameraStreamReceiver(BaseStreamReceiver):
-    """Webcam laptop / USB UVC camera (DirectShow trên Windows)."""
+    """
+    Webcam laptop / USB UVC camera (DirectShow trên Windows) chạy luồng nền bất đồng bộ (WP40).
+    - Tuân thủ nghiêm nguyên tắc đơn luồng sở hữu `cv2.VideoCapture` (`open`/`read`/`release` chỉ trong `_worker`).
+    - Giữ duy nhất frame mới nhất (Latest-Frame Condition) phá bỏ bẫy Half-Rate VSync Lock trên `_run_loop`.
+    - Cấu hình `MJPG` (fallback `YUY2`), `30 FPS`, `BUFFERSIZE=1` và đo `measured_fps` thực tế của cảm biến.
+    """
 
-    def __init__(self, source: Any = 0, **kwargs):
+    def __init__(
+        self,
+        source: Any = 0,
+        timeout_sec: float = 0.5,
+        prefer_mjpg: bool = True,
+        target_fps: float = 30.0,
+        **kwargs,
+    ):
         super().__init__(source)
         self.device_index = int(source)
         self.name = f"camera_{self.device_index}"
         self.is_live = True
+        self.timeout_sec = max(0.05, float(timeout_sec))
+        self.prefer_mjpg = bool(prefer_mjpg)
+        self.target_fps = float(target_fps)
+        self.measured_fps: float = 0.0
         self.cap: Optional[cv2.VideoCapture] = None
+        self._thread: Optional[threading.Thread] = None
+        self._running = False
+        self._open_done = threading.Event()
+        self._open_ok = False
+        self._cond = threading.Condition()
+        self._latest: Optional[np.ndarray] = None
+        self._seq = 0
+        self._read_seq = 0
+
+    def _open_camera_capture(self) -> Tuple[Optional[cv2.VideoCapture], Optional[np.ndarray]]:
+        """Mở VideoCapture trên duy nhất luồng `_worker`, ưu tiên MJPG/30fps/BUFFERSIZE=1 và fallback an toàn."""
+        for use_dshow in (True, False):
+            cap = (
+                cv2.VideoCapture(self.device_index, cv2.CAP_DSHOW)
+                if use_dshow
+                else cv2.VideoCapture(self.device_index)
+            )
+            if not cap.isOpened():
+                cap.release()
+                continue
+            try:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                if self.prefer_mjpg:
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                if self.target_fps > 0:
+                    cap.set(cv2.CAP_PROP_FPS, self.target_fps)
+            except Exception:
+                pass
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                return cap, frame
+            # Fallback YUY2 nếu webcam không hỗ trợ MJPG
+            cap.release()
+            if self.prefer_mjpg:
+                cap2 = (
+                    cv2.VideoCapture(self.device_index, cv2.CAP_DSHOW)
+                    if use_dshow
+                    else cv2.VideoCapture(self.device_index)
+                )
+                if cap2.isOpened():
+                    try:
+                        cap2.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    except Exception:
+                        pass
+                    ok2, frame2 = cap2.read()
+                    if ok2 and frame2 is not None:
+                        return cap2, frame2
+                cap2.release()
+        return None, None
+
+    def _worker(self):
+        cap = None
+        try:
+            cap, first_frame = self._open_camera_capture()
+            if cap is None or first_frame is None:
+                self._open_ok = False
+                self._open_done.set()
+                return
+            self.cap = cap
+            self.height, self.width = first_frame.shape[:2]
+            reported_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            self.fps = reported_fps if reported_fps >= 5.0 else self.target_fps
+            prev_ts = time.monotonic()
+            with self._cond:
+                self._latest = first_frame
+                self._seq = 1
+                self._cond.notify_all()
+            self._open_ok = True
+            self._open_done.set()
+
+            consecutive_fails = 0
+            while self._running:
+                ok, frame = cap.read()
+                if not self._running:
+                    break
+                if not ok or frame is None:
+                    consecutive_fails += 1
+                    if consecutive_fails >= 30:
+                        break
+                    time.sleep(0.005)
+                    continue
+                consecutive_fails = 0
+                now = time.monotonic()
+                dt_cam = now - prev_ts
+                prev_ts = now
+                if 0.005 <= dt_cam <= 1.0:
+                    inst = 1.0 / dt_cam
+                    self.measured_fps = inst if self.measured_fps == 0.0 else (0.88 * self.measured_fps + 0.12 * inst)
+                with self._cond:
+                    self._latest = frame
+                    self._seq += 1
+                    self._cond.notify_all()
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            self.cap = None
+            self._running = False
+            self._open_done.set()
+            with self._cond:
+                self._cond.notify_all()
 
     def open(self) -> bool:
-        self.cap = cv2.VideoCapture(self.device_index, cv2.CAP_DSHOW)
-        if not self.cap.isOpened():
-            self.cap = cv2.VideoCapture(self.device_index)
-        ok, _ = self.cap.read() if self.cap.isOpened() else (False, None)
-        if not ok:
+        self.release()
+        self._open_done.clear()
+        self._open_ok = False
+        self._seq = 0
+        self._read_seq = 0
+        self._latest = None
+        self.measured_fps = 0.0
+        self._running = True
+        self._thread = threading.Thread(target=self._worker, daemon=True, name="CameraCaptureWorker")
+        self._thread.start()
+        self._open_done.wait(timeout=4.0)
+        if not self._open_ok:
             print(f"[!] [CameraReceiver] Không mở được camera #{self.device_index}.")
+            self.release()
             return False
-        self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 30.0
         return True
 
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
-        if self.cap is None:
-            return False, None
-        return self.cap.read()
+        with self._cond:
+            if not self._running and self._seq <= self._read_seq:
+                return False, None
+            if self._seq == self._read_seq:
+                self._cond.wait(timeout=self.timeout_sec)
+            if self._latest is None or self._seq == self._read_seq:
+                return False, None
+            self._read_seq = self._seq
+            frame = self._latest
+        return True, frame
 
     def is_opened(self) -> bool:
-        return self.cap is not None and self.cap.isOpened()
+        return self._running and (self._thread is not None and self._thread.is_alive())
 
     def release(self):
-        if self.cap is not None:
-            self.cap.release()
-            self.cap = None
+        self._running = False
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread is not None and self._thread.is_alive():
+            if threading.current_thread() is not self._thread:
+                self._thread.join(timeout=2.5)
+        self._thread = None
+        with self._cond:
+            self._latest = None
 
 
 
@@ -400,13 +537,22 @@ def find_g3_window() -> Optional[int]:
 
 
 class _WindowsCaptureAdapter:
-    """Adapter bọc thư viện windows-capture (Windows Graphics Capture API, hỗ trợ tới 60 FPS)."""
+    """Adapter bọc thư viện windows-capture (Windows Graphics Capture API, hỗ trợ tới 60 FPS, Condition + crop trước khi copy)."""
 
-    def __init__(self, hwnd: int, min_interval_sec: float = 0.015):
+    def __init__(
+        self,
+        hwnd: int,
+        min_interval_sec: float = 0.015,
+        crop_ui_chrome: bool = False,
+        crop_top_ratio: float = 0.075,
+        crop_bottom_ratio: float = 0.11,
+    ):
         from windows_capture import WindowsCapture
 
         self.latest: Optional[Tuple[float, np.ndarray]] = None
         self.closed = threading.Event()
+        self._cond = threading.Condition()
+        self.already_cropped = bool(crop_ui_chrome)
         self._capture = WindowsCapture(window_hwnd=hwnd, cursor_capture=False)
         next_frame = 0.0
 
@@ -416,7 +562,17 @@ class _WindowsCaptureAdapter:
             try:
                 now = time.monotonic()
                 if now >= next_frame:
-                    self.latest = (now, frame.frame_buffer.copy())
+                    buf = frame.frame_buffer
+                    if crop_ui_chrome and buf.ndim >= 2 and buf.shape[0] >= 240:
+                        h = buf.shape[0]
+                        top = int(round(h * crop_top_ratio))
+                        bot = int(round(h * crop_bottom_ratio))
+                        if (h - top - bot) >= 120:
+                            buf = buf[top : h - bot, :]
+                    copied = buf.copy()
+                    with self._cond:
+                        self.latest = (now, copied)
+                        self._cond.notify_all()
                     next_frame = now + min_interval_sec
             except Exception:
                 pass
@@ -424,6 +580,8 @@ class _WindowsCaptureAdapter:
         @self._capture.event
         def on_closed():
             self.closed.set()
+            with self._cond:
+                self._cond.notify_all()
 
         self._control = self._capture.start_free_threaded()
 
@@ -478,7 +636,13 @@ class G3WindowStreamReceiver(BaseStreamReceiver):
         self._is_minimized = minimized_checker or is_window_minimized
         self._is_open = open_checker or is_window_open
         self._capture_factory = capture_factory or (
-            lambda hwnd: _WindowsCaptureAdapter(hwnd, min_interval_sec=self.min_interval_sec)
+            lambda hwnd: _WindowsCaptureAdapter(
+                hwnd,
+                min_interval_sec=self.min_interval_sec,
+                crop_ui_chrome=self.crop_ui_chrome,
+                crop_top_ratio=self.crop_top_ratio,
+                crop_bottom_ratio=self.crop_bottom_ratio,
+            )
         )
 
         self.hwnd: Optional[int] = None
@@ -603,9 +767,9 @@ class G3WindowStreamReceiver(BaseStreamReceiver):
             self._next_reattach_ts = time.monotonic() + self.reattach_interval_sec
             return False, None
 
-        # Chờ chủ động trong cửa sổ ngắn (read_wait_sec ~60ms) để nhận frame mới ngay khi đến,
-        # tránh trả False sớm khiến vòng lặp GCS bị phạt ngủ 60ms Frame Hold và sụt FPS thực tế.
+        # Chờ thụ động bằng Condition (không busy-poll sleep 2ms trên timer 15.6ms của Windows)
         deadline = time.monotonic() + self.read_wait_sec
+        adapter_cond = getattr(self._adapter, "_cond", None)
         while True:
             latest = getattr(self._adapter, "latest", None)
             now = time.monotonic()
@@ -618,9 +782,18 @@ class G3WindowStreamReceiver(BaseStreamReceiver):
             if captured_ts > self._last_captured_ts:
                 break
 
-            if now >= deadline or not self._running or self._adapter.ended() or self._is_minimized(self.hwnd):
+            remaining = deadline - now
+            if remaining <= 0.0 or not self._running or self._adapter.ended() or self._is_minimized(self.hwnd):
                 return False, None
-            time.sleep(0.002)
+            if adapter_cond is not None:
+                with adapter_cond:
+                    latest2 = getattr(self._adapter, "latest", None)
+                    if latest2 is not None and latest2[0] > self._last_captured_ts:
+                        captured_ts, raw = latest2
+                        break
+                    adapter_cond.wait(timeout=min(remaining, 0.02))
+            else:
+                time.sleep(0.002)
 
         if self._last_captured_ts > 0.0:
             delta_s = captured_ts - self._last_captured_ts
@@ -629,9 +802,11 @@ class G3WindowStreamReceiver(BaseStreamReceiver):
                 self.measured_fps = inst if self.measured_fps == 0.0 else (0.85 * self.measured_fps + 0.15 * inst)
                 self.fps = round(max(5.0, min(60.0, self.measured_fps)), 1)
         self._last_captured_ts = captured_ts
-        cropped = self._crop_ui(raw)
+        cropped = raw if getattr(self._adapter, "already_cropped", False) else self._crop_ui(raw)
         if cropped.ndim == 3 and cropped.shape[2] == 4:
             frame = cv2.cvtColor(cropped, cv2.COLOR_BGRA2BGR)
+        elif getattr(self._adapter, "already_cropped", False):
+            frame = cropped
         else:
             frame = cropped.copy()
 

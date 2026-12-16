@@ -1173,7 +1173,12 @@ class AppearanceMemoryBank:
                     )
                 elif track.hits < 3 or track._pending_proto is not None:
                     need_extract = True
-                elif (frame_idx - track.last_feat_frame) >= self.feature_update_interval:
+                elif (frame_idx % self.feature_update_interval == 0) and (
+                    (frame_idx - track.last_feat_frame) >= max(1, self.feature_update_interval - 1)
+                ):
+                    # Đồng bộ pha batching (WP41): gom nhiều track ổn định vào cùng 1 lượt CUDA Graph
+                    need_extract = True
+                elif (frame_idx - track.last_feat_frame) >= (self.feature_update_interval * 2):
                     need_extract = True
                 if not self.extractor.uses_deep_embedding:
                     extract_mode = track.slicing_mode if track.hits >= 3 else cand_mode

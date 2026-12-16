@@ -990,7 +990,7 @@ async function startCamera() {
         }
         updateCamera();
         if (!['starting','live','hold','waiting','minimized','closed','missing'].includes(cameraState)) return;
-        await new Promise(resolve => setTimeout(resolve, 250));
+        await new Promise(resolve => setTimeout(resolve, 400));
       } catch {
         if (generation !== cameraGeneration) return;
         pollErrors += 1;
@@ -1566,7 +1566,7 @@ let recentlyStale=false;
 setInterval(()=>{
   if(mode!=='live')return;
   updateGeo();
-  pollDroneStatus();
+  if(!['live','hold','waiting','minimized'].includes(cameraState)) pollDroneStatus();
   if(recentlyStale!==isStale()) {recentlyStale=isStale();drawLive();}
 },1000);
 const brand=$('brand').getContext('2d');

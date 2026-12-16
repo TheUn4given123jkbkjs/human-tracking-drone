@@ -33,6 +33,9 @@ class H264VideoWriter:
         height: int,
         crf: int = 18,
         use_wall_clock: bool = False,
+        preset: str = "veryfast",
+        threads: int = 2,
+        prefer_nvenc: bool = False,
     ):
         self.output_path = output_path
         self.fps = fps
@@ -55,20 +58,38 @@ class H264VideoWriter:
                 options={"movflags": "frag_keyframe+empty_moov+default_base_moof"},
             )
             stream_rate = int(round(fps)) if fps > 0 else 30
-            self.stream = self.container.add_stream("libx264", rate=stream_rate)
-            self.stream.width = self.width
-            self.stream.height = self.height
-            self.stream.pix_fmt = "yuv420p"
-            if self.use_wall_clock:
+            use_nvenc = False
+            if prefer_nvenc:
+                try:
+                    self.stream = self.container.add_stream("h264_nvenc", rate=stream_rate)
+                    self.stream.width = self.width
+                    self.stream.height = self.height
+                    self.stream.pix_fmt = "yuv420p"
+                    self.stream.options = {"preset": "p1", "rc": "vbr", "cq": str(max(16, int(crf)))}
+                    self.codec_used = "h264_nvenc (NVENC)"
+                    use_nvenc = True
+                except Exception:
+                    self.stream = None
+                    use_nvenc = False
+
+            if not use_nvenc:
+                self.stream = self.container.add_stream("libx264", rate=stream_rate)
+                self.stream.width = self.width
+                self.stream.height = self.height
+                self.stream.pix_fmt = "yuv420p"
+                self.stream.options = {
+                    "preset": str(preset),
+                    "tune": "zerolatency",
+                    "crf": str(crf),
+                    "threads": str(max(1, int(threads))),
+                }
+                self.codec_used = f"libx264 ({preset}, t={max(1, int(threads))})"
+
+            if self.use_wall_clock and self.stream is not None:
                 # Ghi mốc thời gian PTS chuẩn 1 ms theo đồng hồ thực (VFR chuẩn MP4),
                 # đảm bảo video live luôn phát đúng tốc độ 1.00x bất kể FPS biến thiên.
                 self.stream.time_base = Fraction(1, 1000)
                 self.stream.codec_context.time_base = Fraction(1, 1000)
-            self.stream.options = {
-                "preset": "fast",
-                "tune": "zerolatency",
-                "crf": str(crf)
-            }
         except Exception:
             # Fallback an toàn sang OpenCV mp4v nếu môi trường thiếu PyAV
             self.codec_used = "mp4v (OpenCV fallback)"

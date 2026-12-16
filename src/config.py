@@ -38,8 +38,8 @@ DEFAULT_LOW_CONF_THRESH = 0.35     # Ngưỡng tin cậy kích hoạt khóa EMA 
 DEFAULT_SIM_THRESH = 0.62          # Ngưỡng Cosine Similarity toàn phần (khi ở xa)
 DEFAULT_PARTIAL_SIM_THRESH = 0.50  # Ngưỡng Part-Based Top-2/3 khi che khuất 1 phần ở gần vị trí cũ
 DEFAULT_MAX_LOST_FRAMES = 60       # Fallback theo frame nếu không cung cấp đồng hồ dt
-DEFAULT_MAX_LOST_SEC = 20.0        # Thời gian lưu vết tối đa theo đồng hồ thực cho track thường (giây)
-DEFAULT_LOCKED_LOST_SEC = 45.0     # Thời gian lưu vết tối đa theo đồng hồ thực cho mục tiêu đang khóa (giây)
+DEFAULT_MAX_LOST_SEC = 60.0        # Thời gian lưu vết tối đa theo đồng hồ thực cho track thường (giây)
+DEFAULT_LOCKED_LOST_SEC = 90.0     # Thời gian lưu vết tối đa theo đồng hồ thực cho mục tiêu đang khóa (giây)
 
 # Ngân hàng Prototype Đa Góc Nhìn (Diversity-Gated Add-Merge-Evict, WP22-WP23)
 DEFAULT_MAX_PROTOTYPES = 10        # Số góc nhìn đại diện tối đa (K) cho mỗi track

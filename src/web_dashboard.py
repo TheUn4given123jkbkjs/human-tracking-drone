@@ -19,6 +19,7 @@ import subprocess
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -375,12 +376,16 @@ class GCSPipelineWorker:
         run_gen: Optional[int] = None,
         stop_event: Optional[threading.Event] = None,
     ):
-        with self._lock:
-            ev = stop_event if stop_event is not None else self._stop_event
-            if ev.is_set() or (run_gen is not None and run_gen != self._run_gen):
-                return
-            self._status["state"] = state
-            self._status.update(updates)
+        ev = stop_event if stop_event is not None else self._stop_event
+        if ev.is_set() or (run_gen is not None and run_gen != self._run_gen):
+            return
+        if updates or self._status.get("state") != state:
+            with self._lock:
+                if ev.is_set() or (run_gen is not None and run_gen != self._run_gen):
+                    return
+                self._status["state"] = state
+                if updates:
+                    self._status.update(updates)
         if jpeg_bytes is not None:
             with self._frame_cond:
                 self._latest_jpeg = jpeg_bytes
@@ -408,11 +413,18 @@ class GCSPipelineWorker:
         receiver: Optional[BaseStreamReceiver] = None
         writer: Optional[_AsyncVideoRecorder] = None
         jpeg_encoder: Optional[_AsyncJpegEncoder] = None
+        gme_executor: Optional[ThreadPoolExecutor] = None
 
         def _pub(state: str, jpeg_bytes: Optional[bytes], updates: Dict[str, Any]):
             self._publish_frame(state, jpeg_bytes, updates, run_gen=run_gen, stop_event=stop_event)
 
         try:
+            # Giới hạn OpenCV threadpool về 2 luồng chống tranh core WDDM với YOLO (WP42)
+            try:
+                cv2.setNumThreads(2)
+            except Exception:
+                pass
+            gme_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GMEWorker")
             st = cfg["source_type"]
             src = cfg["source"]
             if st == "file" and not Path(src).is_absolute():
@@ -480,6 +492,12 @@ class GCSPipelineWorker:
             unique_ids: set = set()
             total_reid = 0
             fps_ema = 0.0
+            dt_ema = 0.0
+            ai_ms_ema = 0.0
+            last_idle_jpeg_ts: float = 0.0
+            cached_proto_snap: Optional[Dict[str, Any]] = None
+            cached_proto_total: int = 0
+            first_frame_sent: bool = False
 
             while not stop_event.is_set():
                 t0 = time.perf_counter()
@@ -556,25 +574,48 @@ class GCSPipelineWorker:
                 prev_frame_ts = frame_ts
 
                 frame_idx += 1
-                t_gme0 = time.perf_counter()
-                cam_dx, cam_dy, cam_resp = motion_est.estimate(frame, fg_boxes=prev_fg_boxes)
-                gme_ms = (time.perf_counter() - t_gme0) * 1000.0
+                t_ai0 = time.perf_counter()
+
+                # WP42: Chạy GlobalMotionEstimator song song GPU YOLO trong ThreadPoolExecutor(1)
+                # (giữ nguyên chất lượng BoT-SORT 320×180, 120 corners; ẩn ~2.5 ms vào thời gian GPU YOLO)
+                def _run_gme(fr_in, fg_in):
+                    tg0 = time.perf_counter()
+                    dx_g, dy_g, resp_g = motion_est.estimate(fr_in, fg_boxes=fg_in)
+                    return dx_g, dy_g, resp_g, (time.perf_counter() - tg0) * 1000.0
+
+                fg_snapshot = list(prev_fg_boxes)
+                gme_future = gme_executor.submit(_run_gme, frame, fg_snapshot) if gme_executor is not None else None
 
                 t_trk0 = time.perf_counter()
                 res = tracker.track(frame, frame_idx=frame_idx, dt=step_dt)
                 track_total_ms = (time.perf_counter() - t_trk0) * 1000.0
 
+                if gme_future is not None:
+                    cam_dx, cam_dy, cam_resp, gme_ms = gme_future.result()
+                else:
+                    cam_dx, cam_dy, cam_resp, gme_ms = _run_gme(frame, fg_snapshot)
+
                 speed = getattr(res, "speed", {}) or {}
                 inf_ms = float(speed.get("inference", 0.0))
                 post_ms = float(speed.get("postprocess", 0.0))
-                mem_track_ms = max(0.0, track_total_ms - inf_ms - post_ms)
+                pre_ms = float(speed.get("preprocess", 0.0))
+                mem_track_ms = max(0.0, track_total_ms - inf_ms - post_ms - pre_ms)
                 reacq_list = getattr(res, "reacquired_this_frame", []) or []
                 reacq_ids = [item["track_id"] for item in reacq_list]
                 total_reid += len(reacq_ids)
 
-                # Thu thập BBox thô -> ổn định hóa 1€ Filter + Bù lia camera + Hold theo thời gian thực
+                # WP42 Zero-Double-Sync: đọc trực tiếp res.memory_processed (đã ở CPU), bỏ lần .cpu() thứ 2
                 raw_detections: List[Dict[str, Any]] = []
-                if res.boxes is not None and res.boxes.id is not None and len(res.boxes.id) > 0:
+                mem_proc = getattr(res, "memory_processed", None)
+                if mem_proc:
+                    for item in mem_proc:
+                        bx = item["bbox"]
+                        raw_detections.append({
+                            "track_id": int(item["track_id"]),
+                            "bbox": (float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])),
+                            "conf": float(item.get("conf", 0.0)),
+                        })
+                elif res.boxes is not None and res.boxes.id is not None and len(res.boxes.id) > 0:
                     tids = res.boxes.id.int().cpu().tolist()
                     xyxys = res.boxes.xyxy.cpu().numpy()
                     confs = res.boxes.conf.cpu().numpy() if res.boxes.conf is not None else [0.0] * len(tids)
@@ -635,9 +676,11 @@ class GCSPipelineWorker:
                 rendered, _ = visualizer.draw_stabilized_tracks(
                     frame, stabilized, reacquired_ids=reacq_ids, locked_id=locked_id
                 )
-                dt = max(1e-4, time.perf_counter() - t0)
-                inst_fps = 1.0 / dt
-                fps_ema = inst_fps if fps_ema == 0.0 else (0.8 * fps_ema + 0.2 * inst_fps)
+
+                # WP43: True Output FPS không thiên lệch Jensen (`1 / dt_ema` từ wall-clock `step_dt`)
+                # + tách rõ năng lực AI (`ai_work_ms`, `ai_fps`) và tốc độ cảm biến (`source_fps`)
+                dt_ema = step_dt if dt_ema == 0.0 else (0.85 * dt_ema + 0.15 * step_dt)
+                fps_ema = 1.0 / max(1e-4, dt_ema)
 
                 rendered = visualizer.draw_hud(
                     rendered,
@@ -657,9 +700,32 @@ class GCSPipelineWorker:
                 if writer is not None:
                     writer.write(rendered, timestamp_sec=frame_ts)
 
+                t_enc0 = time.perf_counter()
+                now_enc = t_enc0
+                # WP43 Lazy JPEG: nén mỗi frame khi có client MJPEG; giữ 4 Hz cho /api/frame khi 0 client
+                need_jpeg = (
+                    (self._active_stream_clients > 0)
+                    or (not first_frame_sent)
+                    or ((now_enc - last_idle_jpeg_ts) >= 0.25)
+                )
+                if need_jpeg:
+                    jpeg_encoder.submit(rendered, "live", {})
+                    first_frame_sent = True
+                    last_idle_jpeg_ts = now_enc
+                encode_ms = (time.perf_counter() - t_enc0) * 1000.0
+
+                ai_work_ms = (time.perf_counter() - t_ai0) * 1000.0
+                ai_ms_ema = ai_work_ms if ai_ms_ema == 0.0 else (0.85 * ai_ms_ema + 0.15 * ai_work_ms)
+                ai_fps = 1000.0 / max(0.5, ai_ms_ema)
+                raw_src_fps = float(getattr(receiver, "measured_fps", 0.0) or 0.0)
+                source_fps = raw_src_fps if raw_src_fps >= 1.0 else fps_ema
+
                 status_updates = {
                     "people": len(active_ids),
                     "fps": round(fps_ema, 1),
+                    "ai_fps": round(ai_fps, 1),
+                    "source_fps": round(source_fps, 1),
+                    "ai_work_ms": round(ai_work_ms, 2),
                     "inf_ms": round(inf_ms, 2),
                     "post_ms": round(post_ms, 2),
                     "reid_count": total_reid,
@@ -674,20 +740,28 @@ class GCSPipelineWorker:
                     "record_path": record_path,
                     "message": "",
                 }
-                _pub("live", None, status_updates)
-
-                t_enc0 = time.perf_counter()
-                jpeg_encoder.submit(rendered, "live", {})
-                encode_ms = (time.perf_counter() - t_enc0) * 1000.0
                 with self._lock:
+                    if not (stop_event.is_set() or run_gen != self._run_gen):
+                        self._status["state"] = "live"
+                        self._status.update(status_updates)
                     self._last_detections = detections_meta
                     self._frame_size = (frame.shape[1], frame.shape[0])
                     sink = self._telemetry_sink
-                if sink is not None:
+
+                # WP43 Stop-Teardown Guard: bỏ qua frame bị đóng băng khi người dùng bấm Stop/đóng app
+                if sink is not None and not stop_event.is_set():
                     mb = tracker.memory_bank
                     mem_evs = getattr(res, "memory_events", None)
-                    proto_snap = mb.get_prototype_bank_snapshot() if (mb is not None and hasattr(mb, "get_prototype_bank_snapshot")) else None
-                    proto_total = sum(v.get("count", 0) for v in proto_snap.values()) if isinstance(proto_snap, dict) else 0
+                    if mb is not None and hasattr(mb, "get_prototype_bank_snapshot"):
+                        if (cached_proto_snap is None) or bool(mem_evs) or (frame_idx % 5 == 0):
+                            cached_proto_snap = mb.get_prototype_bank_snapshot()
+                            cached_proto_total = (
+                                sum(v.get("count", 0) for v in cached_proto_snap.values())
+                                if isinstance(cached_proto_snap, dict)
+                                else 0
+                            )
+                    proto_snap = cached_proto_snap
+                    proto_total = cached_proto_total
                     ema_locked_this = int(getattr(mb, "ema_locked_this_frame", 0)) if mb is not None else 0
                     sink.record_frame(
                         frame_idx,
@@ -698,6 +772,8 @@ class GCSPipelineWorker:
                             "model": detector.model_name,
                             "source_type": st,
                             "fps": round(fps_ema, 1),
+                            "ai_fps": round(ai_fps, 1),
+                            "source_fps": round(source_fps, 1),
                             "locked_id": locked_id,
                             "frame_w": frame.shape[1],
                             "frame_h": frame.shape[0],
@@ -705,6 +781,9 @@ class GCSPipelineWorker:
                         },
                         layer_metrics={
                             "step_dt_ms": step_dt * 1000.0,
+                            "ai_work_ms": ai_work_ms,
+                            "ai_fps": ai_fps,
+                            "source_fps": source_fps,
                             "cam_dx": cam_dx,
                             "cam_dy": cam_dy,
                             "pan_mag": float(np.hypot(cam_dx, cam_dy)),
@@ -749,6 +828,11 @@ class GCSPipelineWorker:
             if receiver is not None:
                 try:
                     receiver.release()
+                except Exception:
+                    pass
+            if gme_executor is not None:
+                try:
+                    gme_executor.shutdown(wait=True)
                 except Exception:
                     pass
             if jpeg_encoder is not None:
@@ -997,7 +1081,9 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
                     b"Content-Type: image/jpeg\r\n"
                     + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
                 )
-                self.wfile.write(header + jpeg + b"\r\n")
+                self.wfile.write(header)
+                self.wfile.write(jpeg)
+                self.wfile.write(b"\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
@@ -1023,7 +1109,9 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
             self.reply_json(200, {"videos": list_sample_videos()})
         elif path == "/api/camera":
             self.server.last_client = time.monotonic()
-            self.reply_json(200, worker.get_camera_status())
+            cam_st = worker.get_camera_status()
+            cam_st["drone"] = worker.get_drone_status()
+            self.reply_json(200, cam_st)
         elif path == "/api/frame":
             self.server.last_client = time.monotonic()
             photo = worker.get_latest_frame()

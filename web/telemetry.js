@@ -462,6 +462,6 @@ if (location.protocol !== 'file:') {
   const pulse = () => fetch('/api/pulse').catch(() => {});
   pulse();
   setInterval(pulse, 15000);
-  setInterval(pollTelemetry, 200);
+  setInterval(pollTelemetry, 500);
   pollTelemetry();
 }

@@ -170,6 +170,8 @@ class BBoxTelemetryStore:
                 "model": status_meta.get("model", self._meta["model"]),
                 "source_type": status_meta.get("source_type", self._meta["source_type"]),
                 "fps": status_meta.get("fps", 0.0),
+                "ai_fps": status_meta.get("ai_fps", 0.0),
+                "source_fps": status_meta.get("source_fps", 0.0),
                 "people": len(stabilized),
                 "locked_id": status_meta.get("locked_id"),
                 "frame_w": status_meta.get("frame_w", 0),
@@ -182,6 +184,9 @@ class BBoxTelemetryStore:
                     "t": t_rel,
                     "l1_source": {
                         "fps": status_meta.get("fps", 0.0),
+                        "ai_fps": round(float(lm.get("ai_fps", status_meta.get("ai_fps", 0.0))), 1),
+                        "source_fps": round(float(lm.get("source_fps", status_meta.get("source_fps", 0.0))), 1),
+                        "ai_work_ms": round(float(lm.get("ai_work_ms", 0.0)), 2),
                         "dt_ms": round(float(lm.get("step_dt_ms", 0.0)), 1),
                         "res": f"{status_meta.get('frame_w', 0)}x{status_meta.get('frame_h', 0)}",
                     },
@@ -199,11 +204,13 @@ class BBoxTelemetryStore:
                     },
                     "l4_memory": {
                         "active": int(lm.get("mem_active", 0)),
+                        "dormant": int(lm.get("mem_dormant", 0)),
                         "lost": int(lm.get("mem_lost", 0)),
                         "proto_total": int(lm.get("proto_total", 0)),
                         "ema_locked": int(lm.get("ema_locked_this", 0)),
                         "reid_total": int(lm.get("reid_total", 0)),
                         "ms": round(float(lm.get("track_ms", 0.0)), 2),
+                        "reid_ms": round(float(lm.get("reid_ms", 0.0)), 2),
                     },
                     "l5_stabilizer": {
                         "hold": ff_this - occ_ff_this,
@@ -247,6 +254,8 @@ class BBoxTelemetryStore:
                     "inf": round(float(lm.get("inf_ms", 0.0)), 2),
                     "gme": round(float(lm.get("gme_ms", 0.0)), 2),
                     "trk": round(float(lm.get("track_ms", 0.0)), 2),
+                    "reid": round(float(lm.get("reid_ms", 0.0)), 2),
+                    "ai": round(float(lm.get("ai_work_ms", 0.0)), 2),
                     "stb": round(float(lm.get("stab_ms", 0.0)), 2),
                     "enc": round(float(lm.get("encode_ms", 0.0)), 2),
                     "pan": round(float(lm.get("pan_mag", 0.0)), 1),
@@ -254,10 +263,12 @@ class BBoxTelemetryStore:
                     "lst": int(lm.get("mem_lost", 0)),
                 },
             })
+            self._snap_cache = None
 
     def on_session_end(self, auto_export: bool = False):
         with self._lock:
             self._meta["state"] = "idle"
+            self._snap_cache = None
             should_export = auto_export and self._total_frames >= 5
         if should_export:
             try:
@@ -279,6 +290,7 @@ class BBoxTelemetryStore:
             self._occ_ff_events = 0
             self._spike_events = 0
             self._track_hits.clear()
+            self._snap_cache = None
             self._t0 = time.perf_counter()
         return {"ok": True}
 
@@ -287,6 +299,10 @@ class BBoxTelemetryStore:
         ev_lim = int(event_limit) if event_limit else 0
         ef = (event_filter or "ALL").upper()
         with self._lock:
+            cache = getattr(self, "_snap_cache", None)
+            cache_key = (self._total_frames, self._meta.get("state"), hist_lim, ev_lim, ef)
+            if cache is not None and cache[0] == cache_key:
+                return cache[1]
             n_hist = len(self._history)
             start_idx = max(0, n_hist - hist_lim)
             hist = list(islice(self._history, start_idx, n_hist))
@@ -303,31 +319,34 @@ class BBoxTelemetryStore:
             ev_counts = dict(self._event_counts)
             proto_bank = dict(self._prototype_bank)
             ev_total = len(self._session_events)
-            if ef == "ALL":
-                if ev_lim > 0:
-                    start_ev = max(0, ev_total - ev_lim)
-                    evs_slice = list(islice(self._session_events, start_ev, ev_total))
-                else:
-                    evs_slice = list(self._session_events)
+            # Chỉ sao chép tham chiếu ngắn gọn dưới lock, đẩy toàn bộ lọc event ra ngoài lock (WP43)
+            if ef == "ALL" and ev_lim > 0:
+                start_ev = max(0, ev_total - ev_lim)
+                raw_evs = list(islice(self._session_events, start_ev, ev_total))
             else:
-                if ef == "REID":
-                    match_fn = lambda e: e.get("type") in ("REID_OK", "REMAP_CHANGE", "NEW_ID", "TENTATIVE_WAIT", "REID_AMBIGUOUS")
-                elif ef == "REMAP":
-                    match_fn = lambda e: e.get("type") in ("REMAP_CHANGE", "ID_PINGPONG", "REID_REJECT", "REID_AMBIGUOUS")
-                elif ef == "PROTO":
-                    match_fn = lambda e: str(e.get("type", "")).startswith("PROTO_") or e.get("type") == "BORDER_CLIP_SKIP"
-                else:
-                    match_fn = lambda e: e.get("type") == ef
-                if ev_lim > 0:
-                    evs_slice = []
-                    for ev in reversed(self._session_events):
-                        if match_fn(ev):
-                            evs_slice.append(ev)
-                            if len(evs_slice) >= ev_lim:
-                                break
-                    evs_slice.reverse()
-                else:
-                    evs_slice = [e for e in self._session_events if match_fn(e)]
+                raw_evs = list(self._session_events)
+
+        if ef == "ALL":
+            evs_slice = raw_evs
+        else:
+            if ef == "REID":
+                match_fn = lambda e: e.get("type") in ("REID_OK", "REMAP_CHANGE", "NEW_ID", "TENTATIVE_WAIT", "REID_AMBIGUOUS")
+            elif ef == "REMAP":
+                match_fn = lambda e: e.get("type") in ("REMAP_CHANGE", "ID_PINGPONG", "REID_REJECT", "REID_AMBIGUOUS")
+            elif ef == "PROTO":
+                match_fn = lambda e: str(e.get("type", "")).startswith("PROTO_") or e.get("type") == "BORDER_CLIP_SKIP"
+            else:
+                match_fn = lambda e: e.get("type") == ef
+            if ev_lim > 0:
+                evs_slice = []
+                for ev in reversed(raw_evs):
+                    if match_fn(ev):
+                        evs_slice.append(ev)
+                        if len(evs_slice) >= ev_lim:
+                            break
+                evs_slice.reverse()
+            else:
+                evs_slice = [e for e in raw_evs if match_fn(e)]
 
         win_hits: Dict[int, int] = {}
         for item in hist:
@@ -360,6 +379,8 @@ class BBoxTelemetryStore:
             "inf_ms": [item["m"]["inf"] for item in hist],
             "gme_ms": [item["m"]["gme"] for item in hist],
             "track_ms": [item["m"]["trk"] for item in hist],
+            "reid_ms": [item["m"].get("reid", 0.0) for item in hist],
+            "ai_work_ms": [item["m"].get("ai", 0.0) for item in hist],
             "stab_ms": [item["m"]["stb"] for item in hist],
             "encode_ms": [item["m"]["enc"] for item in hist],
             "pan_mag": [item["m"]["pan"] for item in hist],
@@ -402,11 +423,13 @@ class BBoxTelemetryStore:
             avg_s = sum(stb_j_list) / len(stb_j_list)
             jitter_red = round(100.0 * (avg_r - avg_s) / max(avg_r, 1e-6), 1)
 
-        return {
+        snap_out = {
             "state": st.get("state", "idle"),
             "model": st.get("model", DEFAULT_MODEL),
             "source_type": st.get("source_type", ""),
             "fps": st.get("fps", 0.0),
+            "ai_fps": st.get("ai_fps", 0.0),
+            "source_fps": st.get("source_fps", 0.0),
             "people": st.get("people", 0),
             "locked_id": locked,
             "frame_w": st.get("frame_w", 0),
@@ -434,6 +457,10 @@ class BBoxTelemetryStore:
             "last_export": last_exp,
             "total_tracked_ids": total_tracked_ids,
         }
+        with self._lock:
+            if self._total_frames == total_f:
+                self._snap_cache = (cache_key, snap_out)
+        return snap_out
 
     def export(self, save_png: bool = True) -> Dict[str, Any]:
         """Xuất JSON (kèm trọn bộ sự kiện Tầng 4 toàn phiên + Prototype Bank) & ảnh PNG 3 tầng vào `outputs/telemetry/`."""
