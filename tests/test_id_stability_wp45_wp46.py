@@ -24,7 +24,7 @@ class _StubDeepExtractor(AppearanceFeatureExtractor):
     def infer_slicing_mode(self, bbox):
         return "unified"
 
-    def extract_batch(self, frame, bboxes, mode_overrides=None):
+    def extract_batch(self, frame, bboxes, mode_overrides=None, **kwargs):
         out = []
         for b in bboxes:
             v = np.asarray(self._vec_fn(b), dtype=np.float32)

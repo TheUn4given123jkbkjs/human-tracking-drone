@@ -19,9 +19,13 @@ INCLUDE_FILES = [
     "launch_dashboard.py",
     "track_drone.py",
     "scripts/open_g3.cmd",
+    "models/yolo26n_seg/weights/best.pt",
     "models/yolo26n_merged/weights/best.pt",
+    "models/reid/osnet_ain_x1_0_msmt17.pth",
+    "models/reid/osnet_x0_25_msmt17.pth",
 ]
 INCLUDE_DIRS = [
+    "configs",
     "src",
     "web",
 ]

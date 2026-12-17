@@ -6,6 +6,11 @@
   <title>Drone Dashboard</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="geometry.js"></script>
+  <script defer src="i18n.js"></script>
+  <script defer src="demo_player.js"></script>
+  <script defer src="map_planner.js"></script>
+  <script defer src="video_ai.js"></script>
+  <script defer src="drone_c2.js"></script>
   <script defer src="dashboard.js"></script>
 </head>
 <body>
@@ -65,7 +70,7 @@
         <div id="mapStage" class="map-stage" data-tool="pan">
           <div id="tiles" aria-hidden="true"></div>
           <canvas id="map" tabindex="0" data-aria="missionMap" aria-label="Mapa mise"></canvas>
-          <div class="map-overlay" id="mapOverlay"><p id="mapInstruction"></p></div>
+          <div class="map-overlay"><p id="mapInstruction"></p></div>
           <div class="zoom" id="zoom" hidden>
             <button id="plus" type="button" aria-label="Přiblížit" data-aria="zoomIn">+</button>
             <input type="range" id="zoomRange" min="3" max="19" value="17" data-aria="zoomLevel" aria-label="Měřítko mapy">
@@ -179,7 +184,7 @@
     </form>
   </dialog>
   <dialog id="droneConnDialog">
-    <div id="droneConnContent">
+    <div>
       <div class="dialog-section-head">
         <h2 data-i="droneConnBtn">Kết nối Drone</h2>
         <span class="chip" id="c2Badge">DISCONNECTED</span>

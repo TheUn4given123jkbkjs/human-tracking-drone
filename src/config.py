@@ -38,8 +38,6 @@ DEFAULT_END2END = True  # Bật thật nhánh one2one Native NMS-Free của YOLO
 # Cấu hình Tối ưu hóa Bộ nhớ Ngoại hình (Adaptive Event-Triggered Appearance Memory)
 DEFAULT_ADAPTIVE_EXTRACTION = True
 DEFAULT_FEATURE_UPDATE_INTERVAL = 3
-DEFAULT_PROXIMITY_THRESH = 60.0    # Khoảng cách tâm pixel kích hoạt bảo vệ chống nhảy ID
-DEFAULT_LOW_CONF_THRESH = 0.35     # Ngưỡng tin cậy kích hoạt khóa EMA chống ô nhiễm
 DEFAULT_SIM_THRESH = 0.62          # Ngưỡng Cosine Similarity toàn phần (khi ở xa)
 DEFAULT_PARTIAL_SIM_THRESH = 0.50  # Ngưỡng Part-Based Top-2/3 khi che khuất 1 phần ở gần vị trí cũ
 DEFAULT_MAX_LOST_FRAMES = 60       # Fallback theo frame nếu không cung cấp đồng hồ dt
