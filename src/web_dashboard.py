@@ -33,7 +33,13 @@ import cv2
 import numpy as np
 
 from src.bbox_stabilizer import BBoxStabilizer, GlobalMotionEstimator
-from src.config import DEFAULT_MODEL, DEFAULT_OUTPUT_DIR, DEFAULT_TRACKER
+from src.config import (
+    DEFAULT_MODEL,
+    DEFAULT_OUTPUT_DIR,
+    DEFAULT_TRACKER,
+    DEFAULT_REID_ARCH,
+    REID_WEIGHTS_REGISTRY,
+)
 from src.detector import UAVDetector
 from src.drone_link import (
     BaseDroneLink,
@@ -241,6 +247,7 @@ class GCSPipelineWorker:
             "model": DEFAULT_MODEL,
             "tracker": DEFAULT_TRACKER,
             "use_memory": True,
+            "reid_arch": DEFAULT_REID_ARCH,
             "record": False,
         }
         self._status: Dict[str, Any] = {
@@ -277,7 +284,7 @@ class GCSPipelineWorker:
             with self._lock:
                 merged = dict(self._config)
                 if cfg:
-                    for k in ("source_type", "source", "model", "tracker", "use_memory", "record"):
+                    for k in ("source_type", "source", "model", "tracker", "use_memory", "reid_arch", "record"):
                         if k in cfg and cfg[k] is not None:
                             merged[k] = cfg[k]
                 st = str(merged.get("source_type", "g3")).strip().lower()
@@ -448,6 +455,7 @@ class GCSPipelineWorker:
                 tracker_type=cfg.get("tracker", DEFAULT_TRACKER),
                 use_memory=bool(cfg.get("use_memory", True)),
                 reid_backend=str(cfg.get("reid_backend", "hybrid")),
+                reid_arch=cfg.get("reid_arch", DEFAULT_REID_ARCH),
             )
             visualizer = TrackingVisualizer(show_trail=False)
             motion_est = GlobalMotionEstimator()
@@ -576,24 +584,24 @@ class GCSPipelineWorker:
                 frame_idx += 1
                 t_ai0 = time.perf_counter()
 
-                # WP42: Chạy GlobalMotionEstimator song song GPU YOLO trong ThreadPoolExecutor(1)
-                # (giữ nguyên chất lượng BoT-SORT 320×180, 120 corners; ẩn ~2.5 ms vào thời gian GPU YOLO)
+                # WP42+WP46: Chạy GlobalMotionEstimator song song GPU YOLO trong ThreadPoolExecutor(1)
+                # và chia sẻ luôn ma trận affine 2x3 cho BoT-SORT (0 ms chạy trùng Optical Flow)
                 def _run_gme(fr_in, fg_in):
                     tg0 = time.perf_counter()
                     dx_g, dy_g, resp_g = motion_est.estimate(fr_in, fg_boxes=fg_in)
-                    return dx_g, dy_g, resp_g, (time.perf_counter() - tg0) * 1000.0
+                    return dx_g, dy_g, resp_g, (time.perf_counter() - tg0) * 1000.0, motion_est.last_affine_full
 
                 fg_snapshot = list(prev_fg_boxes)
                 gme_future = gme_executor.submit(_run_gme, frame, fg_snapshot) if gme_executor is not None else None
 
                 t_trk0 = time.perf_counter()
-                res = tracker.track(frame, frame_idx=frame_idx, dt=step_dt)
+                res = tracker.track(frame, frame_idx=frame_idx, dt=step_dt, gmc_future=gme_future)
                 track_total_ms = (time.perf_counter() - t_trk0) * 1000.0
 
                 if gme_future is not None:
-                    cam_dx, cam_dy, cam_resp, gme_ms = gme_future.result()
+                    cam_dx, cam_dy, cam_resp, gme_ms, _ = gme_future.result()
                 else:
-                    cam_dx, cam_dy, cam_resp, gme_ms = _run_gme(frame, fg_snapshot)
+                    cam_dx, cam_dy, cam_resp, gme_ms, _ = _run_gme(frame, fg_snapshot)
 
                 speed = getattr(res, "speed", {}) or {}
                 inf_ms = float(speed.get("inference", 0.0))
@@ -606,12 +614,16 @@ class GCSPipelineWorker:
 
                 # WP42 Zero-Double-Sync: đọc trực tiếp res.memory_processed (đã ở CPU), bỏ lần .cpu() thứ 2
                 raw_detections: List[Dict[str, Any]] = []
+                mask_by_tid: Dict[int, Any] = {}
                 mem_proc = getattr(res, "memory_processed", None)
                 if mem_proc:
                     for item in mem_proc:
                         bx = item["bbox"]
+                        tid_i = int(item["track_id"])
+                        if item.get("mask") is not None:
+                            mask_by_tid[tid_i] = item["mask"]
                         raw_detections.append({
-                            "track_id": int(item["track_id"]),
+                            "track_id": tid_i,
                             "bbox": (float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3])),
                             "conf": float(item.get("conf", 0.0)),
                         })
@@ -652,12 +664,15 @@ class GCSPipelineWorker:
 
                 for sd in stabilized:
                     tid = int(sd["track_id"])
+                    if locked_id is not None and tid == locked_id and tid in mask_by_tid:
+                        sd["mask"] = mask_by_tid[tid]
                     b = tuple(int(round(v)) for v in sd["bbox"])
                     detections_meta.append({"track_id": tid, "bbox": b, "conf": float(sd["conf"])})
                     if not sd.get("is_forward_fill", False):
                         prev_fg_boxes.append(tuple(float(v) for v in sd["bbox"]))
                     active_ids.append(tid)
-                    unique_ids.add(tid)
+                    if tid > 0:
+                        unique_ids.add(tid)
                     if locked_id is not None and tid == locked_id:
                         locked_bbox = b
 
@@ -932,9 +947,11 @@ class GCSPipelineWorker:
         px = norm_x * w
         py = norm_y * h
 
-        # Ưu tiên BBox chứa chính xác điểm click (chọn hộp nhỏ nhất nếu lồng nhau)
+        # Ưu tiên BBox chứa chính xác điểm click (chọn hộp nhỏ nhất nếu lồng nhau; bỏ qua ID tạm < 0)
         containing = []
         for d in dets:
+            if int(d["track_id"]) <= 0:
+                continue
             x1, y1, x2, y2 = d["bbox"]
             if x1 <= px <= x2 and y1 <= py <= y2:
                 area = max(1, (x2 - x1) * (y2 - y1))
@@ -947,6 +964,8 @@ class GCSPipelineWorker:
         best_id = None
         best_dist = 40.0
         for d in dets:
+            if int(d["track_id"]) <= 0:
+                continue
             x1, y1, x2, y2 = d["bbox"]
             cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
             dist = float(np.hypot(px - cx, py - cy))
@@ -1104,7 +1123,20 @@ class GCSRequestHandler(BaseHTTPRequestHandler):
             self.server.last_client = time.monotonic()
             self.reply(204)
         elif path == "/api/models":
-            self.reply_json(200, {"models": list(UAVDetector.list_models().keys()), "default": DEFAULT_MODEL})
+            all_mdls = list(UAVDetector.list_models().keys())
+            ui_mdls = [m for m in all_mdls if m != "yolo26n_coco"]
+            if DEFAULT_MODEL in ui_mdls:
+                ui_mdls.remove(DEFAULT_MODEL)
+                ui_mdls.insert(0, DEFAULT_MODEL)
+            self.reply_json(
+                200,
+                {
+                    "models": ui_mdls or all_mdls,
+                    "default": DEFAULT_MODEL,
+                    "reid_arches": list(REID_WEIGHTS_REGISTRY.keys()),
+                    "default_reid_arch": DEFAULT_REID_ARCH,
+                },
+            )
         elif path == "/api/videos":
             self.reply_json(200, {"videos": list_sample_videos()})
         elif path == "/api/camera":

@@ -26,9 +26,10 @@ class TrackingVisualizer:
 
     def get_color(self, track_id: int) -> Tuple[int, int, int]:
         """Tạo màu sắc riêng biệt, cố định và nổi bật cho từng ID."""
-        color_r = (track_id * 67) % 255
-        color_g = (track_id * 131) % 255
-        color_b = (track_id * 193) % 255
+        tid = abs(int(track_id))
+        color_r = (tid * 67) % 255
+        color_g = (tid * 131) % 255
+        color_b = (tid * 193) % 255
         return (color_b, color_g, color_r)
 
     def draw_hud(
@@ -98,10 +99,15 @@ class TrackingVisualizer:
                     self.track_history[track_id] = hist
                 hist.append((cx, cy))
 
-            is_locked = (locked_id is not None and track_id == locked_id)
-            is_reid = (track_id in reacquired_set)
+            is_tentative = (track_id < 0)
+            is_locked = (not is_tentative) and (locked_id is not None and track_id == locked_id)
+            is_reid = (not is_tentative) and (track_id in reacquired_set)
 
-            if is_locked:
+            if is_tentative:
+                color = (165, 165, 165)
+                thickness = 1
+                text_color = (0, 0, 0)
+            elif is_locked:
                 color = (0, 0, 255)
                 thickness = 2
                 text_color = (255, 255, 255)
@@ -119,7 +125,9 @@ class TrackingVisualizer:
                 text_color = (0, 0, 0)
 
             label = f"#{track_id} ({conf:.2f})"
-            if is_locked:
+            if is_tentative:
+                label = f"TENT ({conf:.2f})"
+            elif is_locked:
                 label = f"LOCK #{track_id}" + (" [HOLD]" if is_ff else "")
             elif is_reid:
                 label = f"#{track_id} [RE-ID]"
@@ -147,6 +155,18 @@ class TrackingVisualizer:
             else:
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
                 if is_locked:
+                    # Vẽ viền mặt nạ thân người thật của YOLO26n-seg quanh mục tiêu đang LOCK (< 0.08 ms, WP49.3)
+                    m_roi = det.get("mask")
+                    bw_i, bh_i = max(1, x2 - x1), max(1, y2 - y1)
+                    if m_roi is not None and getattr(m_roi, "size", 0) >= 4 and bw_i >= 8 and bh_i >= 8:
+                        rx1, ry1 = max(0, x1), max(0, y1)
+                        rx2, ry2 = min(fw, x2), min(fh, y2)
+                        if rx2 > rx1 + 4 and ry2 > ry1 + 4:
+                            m_u8 = (np.asarray(m_roi) > 0).astype(np.uint8) * 255
+                            m_res = cv2.resize(m_u8, (rx2 - rx1, ry2 - ry1), interpolation=cv2.INTER_NEAREST)
+                            cnts, _ = cv2.findContours(m_res, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                            if cnts:
+                                cv2.drawContours(frame[ry1:ry2, rx1:rx2], cnts, -1, (0, 220, 255), 2, cv2.LINE_AA)
                     bw, bh = max(1, x2 - x1), max(1, y2 - y1)
                     r = max(8, min(26, int(min(bw, bh) * 0.35)))
                     cv2.circle(frame, (cx, cy), r, color, 1, cv2.LINE_AA)

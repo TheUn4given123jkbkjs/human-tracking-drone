@@ -25,7 +25,44 @@ from src.config import (
     DEFAULT_REID_BACKEND,
     DEFAULT_REID_WEIGHTS,
     DEFAULT_REID_TINY_BOX_PX,
+    REID_WEIGHTS_REGISTRY,
 )
+
+
+def build_neighbor_occlusion_mask(
+    bbox: Tuple[int, int, int, int],
+    other_bboxes: Sequence[Tuple[int, int, int, int]],
+    grid_hw: Tuple[int, int] = (16, 8),
+    occluded_weight: float = 0.08,
+) -> Optional[np.ndarray]:
+    """
+    Fallback ~15 dòng cho mô hình chỉ có BBox (`yolo26n_merged` UAV, WP48.2):
+    tạo mặt nạ hình học trên lưới `conv5 (16×8)` giảm trọng số các ô bị người đứng phía trước
+    (đáy y2 lớn hơn hoặc diện tích lớn hơn rõ rệt) che khuất.
+    """
+    x1, y1, x2, y2 = bbox
+    bw, bh = max(1.0, float(x2 - x1)), max(1.0, float(y2 - y1))
+    area = bw * bh
+    gh, gw = int(grid_hw[0]), int(grid_hw[1])
+    mask: Optional[np.ndarray] = None
+    for ob in other_bboxes:
+        ox1, oy1, ox2, oy2 = ob
+        ix1, iy1 = max(x1, ox1), max(y1, oy1)
+        ix2, iy2 = min(x2, ox2), min(y2, oy2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+        o_area = max(1.0, float(ox2 - ox1) * float(oy2 - oy1))
+        # Chỉ che nếu người kia đứng gần camera hơn (y2 lớn hơn) hoặc lớn hơn rõ rệt
+        if (oy2 >= y2 - 0.05 * bh) or (o_area > 1.25 * area):
+            if mask is None:
+                mask = np.ones((gh, gw), dtype=np.float32)
+            gx1 = max(0, int(math.floor((ix1 - x1) / bw * gw)))
+            gx2 = min(gw, int(math.ceil((ix2 - x1) / bw * gw)))
+            gy1 = max(0, int(math.floor((iy1 - y1) / bh * gh)))
+            gy2 = min(gh, int(math.ceil((iy2 - y1) / bh * gh)))
+            if gx2 > gx1 and gy2 > gy1:
+                mask[gy1:gy2, gx1:gx2] = occluded_weight
+    return mask
 
 # Bộ đệm dùng chung mô hình OSNet theo đường dẫn trọng số để không nạp trùng VRAM khi reset/tạo lại tracker
 _OSNET_CACHE = {}
@@ -65,10 +102,12 @@ class AppearanceFeatureExtractor:
         aspect_ratio_thresh: float = 1.65,
         slicing_mode: str = "adaptive",
         backend: str = DEFAULT_REID_BACKEND,
-        reid_weights: str = DEFAULT_REID_WEIGHTS,
+        reid_weights: Optional[str] = None,
+        reid_arch: Optional[str] = None,
         reid_device: str = "auto",
         reid_fp16: bool = True,
         tiny_box_px: int = DEFAULT_REID_TINY_BOX_PX,
+        naive_rgb_black_mask: bool = False,
     ):
         self.h_bins = h_bins
         self.s_bins = s_bins
@@ -77,6 +116,13 @@ class AppearanceFeatureExtractor:
         self.aspect_ratio_thresh = aspect_ratio_thresh
         self.slicing_mode = slicing_mode.lower()
         self.tiny_box_px = max(8, int(tiny_box_px))
+        self.naive_rgb_black_mask = bool(naive_rgb_black_mask)
+
+        if reid_weights is None:
+            if reid_arch and str(reid_arch).lower() in REID_WEIGHTS_REGISTRY:
+                reid_weights = REID_WEIGHTS_REGISTRY[str(reid_arch).lower()]
+            else:
+                reid_weights = DEFAULT_REID_WEIGHTS
 
         self.requested_backend = (backend or DEFAULT_REID_BACKEND).lower().strip()
         if self.requested_backend in ("hsv", "legacy", "hsv_legacy"):
@@ -115,44 +161,75 @@ class AppearanceFeatureExtractor:
         return self.backend
 
     # ------------------------------------------------------------------
-    # Nhánh 1: Foreground-Masked CIELAB (kháng nền & kháng đổi độ sáng)
+    # Nhánh 1: Foreground-Masked CIELAB (dùng Instance Mask thật nếu có, fallback elip — WP48.3)
     # ------------------------------------------------------------------
-    def _extract_fg_lab_color(self, crop: np.ndarray) -> np.ndarray:
+    def _extract_fg_lab_color(
+        self,
+        crop: np.ndarray,
+        fg_mask: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
         """
-        Trích xuất vector 96-D màu tiền cảnh trong không gian CIELAB (tách sắc độ a,b khỏi độ sáng L)
-        kèm mặt nạ elip trung tâm loại bỏ >50% nền tường/cửa ở 4 góc hộp.
+        Trích xuất vector 96-D màu tiền cảnh trong không gian CIELAB (tách sắc độ a,b khỏi độ sáng L).
+        Nếu có `fg_mask` (từ YOLO26n-seg), dùng trực tiếp pixel thân người (co nhẹ 1px tránh viền nền);
+        ngược lại fallback sang mặt nạ elip trung tâm.
         """
         ch, cw = crop.shape[:2]
         if ch < 2 or cw < 2:
             return np.zeros(self.FG_COLOR_DIM, dtype=np.float32)
 
-        # Resize về kích thước chuẩn nhỏ gọn (64×32) để tính cực nhanh (<0.05 ms) và đồng nhất mask
         small = cv2.resize(crop, (32, 64), interpolation=cv2.INTER_AREA)
         lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB)
 
-        # Mặt nạ elip tiền cảnh: tập trung phần thân/đầu, loại 4 góc nền
-        yy, xx = np.ogrid[:64, :32]
-        ell = (((yy - 31.5) / 28.0) ** 2 + ((xx - 15.5) / 12.5) ** 2) <= 1.0
+        fg_bool: Optional[np.ndarray] = None
+        if fg_mask is not None and getattr(fg_mask, "size", 0) > 0:
+            m_arr = np.asarray(fg_mask, dtype=np.float32)
+            if m_arr.ndim == 3:
+                m_arr = m_arr[:, :, 0]
+            if m_arr.max() > 1.5:
+                m_arr = m_arr * (1.0 / 255.0)
+            m_small = cv2.resize(m_arr, (32, 64), interpolation=cv2.INTER_AREA)
+            m_bin = (m_small >= 0.45).astype(np.uint8)
+            if int(np.count_nonzero(m_bin)) >= 40:
+                eroded = cv2.erode(m_bin, np.ones((3, 3), dtype=np.uint8), iterations=1)
+                fg_bool = (eroded > 0) if int(np.count_nonzero(eroded)) >= 28 else (m_bin > 0)
 
-        # Vùng thân trên/áo (15%..65% chiều cao) -> 8×8 histogram (a, b) = 64 chiều
+        if fg_bool is None:
+            yy, xx = np.ogrid[:64, :32]
+            fg_bool = (((yy - 31.5) / 28.0) ** 2 + ((xx - 15.5) / 12.5) ** 2) <= 1.0
+
+        # Tách phần thân trên (15%..65%) & thân dưới (60%..95%) theo chiều cao thực của mặt nạ tiền cảnh
+        ys = np.where(fg_bool.any(axis=1))[0]
+        if ys.size >= 4:
+            y_top, y_bot = int(ys[0]), int(ys[-1])
+            span_y = max(4, y_bot - y_top + 1)
+            u0 = min(63, y_top + int(0.15 * span_y))
+            u1 = min(64, max(u0 + 2, y_top + int(0.65 * span_y)))
+            l0 = min(62, y_top + int(0.60 * span_y))
+            l1 = min(64, max(l0 + 2, y_top + int(0.95 * span_y)))
+        else:
+            u0, u1, l0, l1 = 10, 42, 38, 61
+
         m_upper = np.zeros((64, 32), dtype=np.uint8)
-        m_upper[10:42, :] = (ell[10:42, :]).astype(np.uint8) * 255
-        h_upper = cv2.calcHist([lab], [1, 2], m_upper, [8, 8], [64, 192, 64, 192]).flatten().astype(np.float32)
-        nu = float(np.linalg.norm(h_upper))
-        if nu > 1e-6:
-            h_upper /= nu
+        m_upper[u0:u1, :] = fg_bool[u0:u1, :].astype(np.uint8) * 255
+        if int(np.count_nonzero(m_upper)) >= 4:
+            h_upper = cv2.calcHist([lab], [1, 2], m_upper, [8, 8], [64, 192, 64, 192]).flatten().astype(np.float32)
+            nu = float(np.linalg.norm(h_upper))
+            if nu > 1e-6:
+                h_upper /= nu
+        else:
+            h_upper = np.zeros(64, dtype=np.float32)
 
-        # Vùng thân dưới/quần (60%..95% chiều cao) -> 4×4 histogram (a, b) = 16 chiều
         m_lower = np.zeros((64, 32), dtype=np.uint8)
-        m_lower[38:61, :] = (ell[38:61, :]).astype(np.uint8) * 255
-        h_lower = cv2.calcHist([lab], [1, 2], m_lower, [4, 4], [64, 192, 64, 192]).flatten().astype(np.float32)
-        nl = float(np.linalg.norm(h_lower))
-        if nl > 1e-6:
-            h_lower /= nl
+        m_lower[l0:l1, :] = fg_bool[l0:l1, :].astype(np.uint8) * 255
+        if int(np.count_nonzero(m_lower)) >= 4:
+            h_lower = cv2.calcHist([lab], [1, 2], m_lower, [4, 4], [64, 192, 64, 192]).flatten().astype(np.float32)
+            nl = float(np.linalg.norm(h_lower))
+            if nl > 1e-6:
+                h_lower /= nl
+        else:
+            h_lower = np.zeros(16, dtype=np.float32)
 
-        # Kênh độ sáng tương đối (L chuẩn hóa min-max trong chính elip tiền cảnh -> kháng tối/sáng toàn cục) = 16 chiều
-        m_all = (ell).astype(np.uint8) * 255
-        L_vals = lab[:, :, 0][ell].astype(np.float32)
+        L_vals = lab[:, :, 0][fg_bool].astype(np.float32)
         if L_vals.size >= 8:
             p5, p95 = float(np.percentile(L_vals, 5)), float(np.percentile(L_vals, 95))
             span = max(20.0, p95 - p5)
@@ -164,7 +241,6 @@ class AppearanceFeatureExtractor:
         else:
             h_lum = np.zeros(16, dtype=np.float32)
 
-        # Trọng số: 60% thân trên (a,b) + 25% thân dưới (a,b) + 15% phân bố sáng tương đối
         vec = np.concatenate([
             math.sqrt(0.60) * h_upper,
             math.sqrt(0.25) * h_lower,
@@ -269,9 +345,15 @@ class AppearanceFeatureExtractor:
         frame: np.ndarray,
         bboxes: Sequence[Tuple[int, int, int, int]],
         mode_overrides: Optional[Sequence[Optional[str]]] = None,
+        masks: Optional[Sequence[Optional[np.ndarray]]] = None,
+        all_frame_bboxes: Optional[Sequence[Tuple[int, int, int, int]]] = None,
     ) -> List[np.ndarray]:
         """
         Trích xuất hàng loạt đặc trưng trong 1 lượt forward GPU cho tất cả bbox hợp lệ.
+        Hỗ trợ:
+        - `masks`: danh sách mặt nạ ROI thân người (từ YOLO26n-seg) -> SPReID conv5 Mask Pooling + Mask FG-CIELAB.
+        - `all_frame_bboxes`: nếu `masks[i]` là None (model box-only như `yolo26n_merged`), tự fallback sang
+          Neighbor-Box Geometric Mask trên lưới `conv5 (16×8)`.
         """
         n = len(bboxes)
         if n == 0:
@@ -288,37 +370,65 @@ class AppearanceFeatureExtractor:
         dims: List[Tuple[int, int]] = []
         valid_indices: List[int] = []
         valid_crops: List[np.ndarray] = []
+        valid_conv5_masks: List[Optional[np.ndarray]] = []
+        valid_lab_masks: List[Optional[np.ndarray]] = []
+        has_any_conv5_mask = False
 
-        # Deep Re-ID OSNet được huấn luyện trên full tight person crop (không cắt mất đầu/vai)
         use_margin = (self.backend == "fg_color")
+        neighbor_pool = list(all_frame_bboxes) if all_frame_bboxes is not None else (list(bboxes) if n > 1 else [])
+
         for idx, bbox in enumerate(bboxes):
             crop, bw, bh = self._crop_bbox(frame, bbox, apply_margin=use_margin)
             crops.append(crop)
             dims.append((bw, bh))
             if crop is not None:
                 valid_indices.append(idx)
-                valid_crops.append(crop)
+                m_in = masks[idx] if (masks is not None and idx < len(masks)) else None
+                if self.naive_rgb_black_mask and m_in is not None and getattr(m_in, "size", 0) > 0:
+                    # Chỉ dùng cho nhánh đối chứng phủ định MGCAM (WP50): bôi đen nền ngay trên RGB
+                    m_r = cv2.resize(np.asarray(m_in, dtype=np.float32), (crop.shape[1], crop.shape[0]), interpolation=cv2.INTER_NEAREST)
+                    crop_for_net = (crop * (m_r >= 0.45)[..., None]).astype(np.uint8)
+                    valid_crops.append(crop_for_net)
+                    valid_conv5_masks.append(None)
+                    valid_lab_masks.append(m_in)
+                else:
+                    valid_crops.append(crop)
+                    if m_in is not None:
+                        valid_conv5_masks.append(m_in)
+                        valid_lab_masks.append(m_in)
+                        has_any_conv5_mask = True
+                    elif len(neighbor_pool) > 1:
+                        others = [ob for ob in neighbor_pool if ob != bbox]
+                        geo_m = build_neighbor_occlusion_mask(bbox, others)
+                        valid_conv5_masks.append(geo_m)
+                        valid_lab_masks.append(None)
+                        if geo_m is not None:
+                            has_any_conv5_mask = True
+                    else:
+                        valid_conv5_masks.append(None)
+                        valid_lab_masks.append(None)
 
         results: List[np.ndarray] = [np.zeros(self.feature_dim, dtype=np.float32) for _ in range(n)]
         if not valid_crops:
             return results
 
         if self.backend == "fg_color":
-            for orig_idx, crop in zip(valid_indices, valid_crops):
-                results[orig_idx] = self._extract_fg_lab_color(crop)
+            for orig_idx, crop, lm in zip(valid_indices, valid_crops, valid_lab_masks):
+                results[orig_idx] = self._extract_fg_lab_color(crop, fg_mask=lm)
             return results
 
-        deep_embs = self._osnet.extract_batch(valid_crops)
+        deep_embs = self._osnet.extract_batch(
+            valid_crops,
+            masks=valid_conv5_masks if has_any_conv5_mask else None,
+        )
         if self.backend == "osnet":
             for orig_idx, emb in zip(valid_indices, deep_embs):
                 results[orig_idx] = emb
             return results
 
-        # Hybrid (608-D thống nhất): 80% Deep OSNet + 20% FG-CIELAB (box bình thường)
-        # và chuyển mượt sang 55% Deep + 45% FG-CIELAB khi box UAV siêu nhỏ (< tiny_box_px)
-        for orig_idx, crop, d_emb in zip(valid_indices, valid_crops, deep_embs):
+        for orig_idx, crop, d_emb, lm in zip(valid_indices, valid_crops, deep_embs, valid_lab_masks):
             bw, bh = dims[orig_idx]
-            c_emb = self._extract_fg_lab_color(crop)
+            c_emb = self._extract_fg_lab_color(crop, fg_mask=lm)
             if min(bw, bh) < self.tiny_box_px:
                 w_deep, w_col = math.sqrt(0.55), math.sqrt(0.45)
             else:

@@ -36,7 +36,7 @@ const copy = {
     videoAiNote:'Chọn nguồn hình ảnh đầu vào và mô hình nhận diện bám vết YOLO26.',
     droneConnNote:'Quét sóng Wi-Fi của Drone (có hỗ trợ mật khẩu), tìm Drone UDP trong mạng hoặc chạy mô phỏng cục bộ.',
     g3HintNote:'Mở ứng dụng Goggle 3 LiveView và bấm Connect trước khi bật AI.',
-    sourceLabel:'Nguồn video', modelLabel:'Mô hình AI', videoFileLabel:'Tệp video mẫu', rtspUrlLabel:'Địa chỉ luồng RTSP', camIdLabel:'Chỉ số Webcam (0, 1…)',
+    sourceLabel:'Nguồn video', modelLabel:'Mô hình AI', reidArchLabel:'Backbone Re-ID', videoFileLabel:'Tệp video mẫu', rtspUrlLabel:'Địa chỉ luồng RTSP', camIdLabel:'Chỉ số Webcam (0, 1…)',
     srcG3:'DJI Goggles 3', srcFile:'Video mẫu', srcCam:'Webcam', srcRtsp:'Wi-Fi RTSP',
     memBank:'Memory Bank (Re-ID)', recH264:'Ghi H.264',
     c2Mock:'Mô phỏng cục bộ (Mock)', c2Udp:'Wi-Fi / LAN (Quét tự động)',
@@ -85,7 +85,7 @@ const copy = {
     videoAiNote:'Choose the video input source and YOLO26 detection/tracking model.',
     droneConnNote:'Scan nearby Drone Wi-Fi (WPA2 password supported), discover UDP drones on LAN, or run local mock.',
     g3HintNote:'Open Goggle 3 LiveView and select Connect before starting AI.',
-    sourceLabel:'Video source', modelLabel:'AI model', videoFileLabel:'Sample video file', rtspUrlLabel:'RTSP stream URL', camIdLabel:'Webcam ID (0, 1…)',
+    sourceLabel:'Video source', modelLabel:'AI model', reidArchLabel:'Re-ID backbone', videoFileLabel:'Sample video file', rtspUrlLabel:'RTSP stream URL', camIdLabel:'Webcam ID (0, 1…)',
     srcG3:'DJI Goggles 3', srcFile:'Sample video', srcCam:'Webcam', srcRtsp:'Wi-Fi RTSP',
     memBank:'Memory Bank (Re-ID)', recH264:'Record H.264',
     c2Mock:'Local Mock Simulator', c2Udp:'Wi-Fi / LAN (Auto-Scan)',
@@ -134,7 +134,7 @@ const copy = {
     videoAiNote:'Vyberte zdroj vstupního videa a AI model YOLO26 pro sledování osob.',
     droneConnNote:'Vyhledejte Wi-Fi dronu (s podporou hesla), najděte UDP drony v síti nebo spusťte místní simulátor.',
     g3HintNote:'Spusťte aplikaci Goggle 3 LiveView a zvolte Connect před spuštěním AI.',
-    sourceLabel:'Zdroj videa', modelLabel:'AI model', videoFileLabel:'Ukázkové video', rtspUrlLabel:'Adresa RTSP proudu', camIdLabel:'ID webkamery (0, 1…)',
+    sourceLabel:'Zdroj videa', modelLabel:'AI model', reidArchLabel:'Re-ID backbone', videoFileLabel:'Ukázkové video', rtspUrlLabel:'Adresa RTSP proudu', camIdLabel:'ID webkamery (0, 1…)',
     srcG3:'DJI Goggles 3', srcFile:'Ukázkové video', srcCam:'Webkamera', srcRtsp:'Wi-Fi RTSP',
     memBank:'Memory Bank (Re-ID)', recH264:'Záznam H.264',
     c2Mock:'Místní simulátor (Mock)', c2Udp:'Wi-Fi / LAN (Automaticky)',
@@ -840,11 +840,22 @@ async function loadOptions() {
       const mData = await mRes.json();
       const sel = $('modelSelect');
       sel.replaceChildren();
-      for (const m of (mData.models || ['yolo26n_merged'])) {
+      for (const m of (mData.models || ['yolo26n_seg', 'yolo26n_merged'])) {
         const opt = document.createElement('option');
         opt.value = m; opt.textContent = m;
         if (m === mData.default) opt.selected = true;
         sel.append(opt);
+      }
+      const rsel = $('reidArchSelect');
+      if (rsel && Array.isArray(mData.reid_arches) && mData.reid_arches.length) {
+        rsel.replaceChildren();
+        for (const arch of mData.reid_arches) {
+          const opt = document.createElement('option');
+          opt.value = arch;
+          opt.textContent = arch === 'osnet_ain_x1_0' ? 'osnet_ain_x1_0 (Mask + High Acc)' : 'osnet_x0_25 (Ultra Light)';
+          if (arch === mData.default_reid_arch) opt.selected = true;
+          rsel.append(opt);
+        }
       }
     }
     if (vRes.ok) {
@@ -900,7 +911,8 @@ function buildSourcePayload() {
   return {
     source_type: sourceType,
     source,
-    model: $('modelSelect').value || 'yolo26n_merged',
+    model: $('modelSelect').value || 'yolo26n_seg',
+    reid_arch: ($('reidArchSelect') && $('reidArchSelect').value) || 'osnet_ain_x1_0',
     use_memory: $('useMemory').checked,
     record: $('recordVideo').checked
   };

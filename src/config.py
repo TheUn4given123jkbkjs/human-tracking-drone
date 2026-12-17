@@ -12,16 +12,21 @@ OUTPUTS_ROOT = Path("outputs")
 DEFAULT_OUTPUT_DIR = OUTPUTS_ROOT / "videos"
 DEFAULT_TELEMETRY_DIR = OUTPUTS_ROOT / "telemetry"
 
-# Mô hình mặc định (YOLO26n Nano - Tối ưu thời gian thực >= 30-60 FPS)
-DEFAULT_MODEL = "yolo26n_merged"
+# Mô hình mặc định (Mask-First: YOLO26n-seg Native NMS-Free; giữ yolo26n_merged fallback cho UAV cao độ)
+DEFAULT_MODEL = (
+    "yolo26n_seg"
+    if (PROJECT_ROOT / "models" / "yolo26n_seg" / "weights" / "best.pt").is_file()
+    else "yolo26n_merged"
+)
 
-# Cấu hình Tracker có sẵn (ưu tiên cấu hình UAV cục bộ đồng bộ DEFAULT_CONF=0.20)
+# Cấu hình Tracker có sẵn (mặc định BoT-SORT hợp nhất GMC + OSNet Re-ID; giữ ByteTrack cho đối chứng)
 _BYTETRACK_UAV_CFG = PROJECT_ROOT / "configs" / "bytetrack_uav.yaml"
+_BOTSORT_UAV_CFG = PROJECT_ROOT / "configs" / "botsort_uav.yaml"
 TRACKER_REGISTRY = {
     "bytetrack": str(_BYTETRACK_UAV_CFG) if _BYTETRACK_UAV_CFG.is_file() else "bytetrack.yaml",
-    "botsort": "botsort.yaml"
+    "botsort": str(_BOTSORT_UAV_CFG) if _BOTSORT_UAV_CFG.is_file() else "botsort.yaml",
 }
-DEFAULT_TRACKER = "bytetrack"
+DEFAULT_TRACKER = "botsort"
 
 # Tham số mặc định của hệ thống
 DEFAULT_CONF = 0.20
@@ -49,9 +54,18 @@ DEFAULT_PROTO_CLEAN_CONF = 0.40    # Clean-Only Gate: chỉ cập nhật prototy
 DEFAULT_PROTO_INTER_MARGIN = 0.05  # Inter-Track Margin Gate: giống chính mình hơn track active khác >= 0.05
 DEFAULT_PROTO_CONSIST_SIM = 0.72   # 2-Frame Consistency Gate: góc nhìn mới phải ổn định 2 frame liên tiếp
 
-# Tái Thiết Kế 5 Tầng Re-ID & Memory Bank (WP35-WP39)
-DEFAULT_REID_BACKEND = "hybrid"    # 'hybrid' (OSNet-x0.25 + FG-CIELAB) | 'osnet' | 'hsv_legacy'
-DEFAULT_REID_WEIGHTS = str(PROJECT_ROOT / "models" / "reid" / "osnet_x0_25_msmt17.pth")
+# Tái Thiết Kế 5 Tầng Re-ID & Memory Bank (WP35-WP39) + OSNet-AIN-x1.0 & Mask Pooling (WP48)
+DEFAULT_REID_BACKEND = "hybrid"    # 'hybrid' (OSNet + FG-CIELAB) | 'osnet' | 'hsv_legacy'
+REID_WEIGHTS_REGISTRY = {
+    "osnet_ain_x1_0": str(PROJECT_ROOT / "models" / "reid" / "osnet_ain_x1_0_msmt17.pth"),
+    "osnet_x0_25": str(PROJECT_ROOT / "models" / "reid" / "osnet_x0_25_msmt17.pth"),
+}
+DEFAULT_REID_ARCH = (
+    "osnet_ain_x1_0"
+    if Path(REID_WEIGHTS_REGISTRY["osnet_ain_x1_0"]).is_file()
+    else "osnet_x0_25"
+)
+DEFAULT_REID_WEIGHTS = REID_WEIGHTS_REGISTRY[DEFAULT_REID_ARCH]
 DEFAULT_REID_TINY_BOX_PX = 24      # Box UAV siêu nhỏ (< 24px) tăng trọng số nhánh màu tiền cảnh CIELAB
 DEFAULT_REID_UPDATE_INTERVAL = 5   # Tần suất trích xuất active track khi dùng Deep Re-ID (amortized < 2 ms/f)
 

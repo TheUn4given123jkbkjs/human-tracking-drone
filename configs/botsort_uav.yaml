@@ -1,0 +1,19 @@
+# Cấu hình BoT-SORT tùy chỉnh cho UAV Human Tracking (WP46)
+# - Sử dụng KalmanFilterXYWH trực tiếp chống trôi tỷ lệ khung hình khi che khuất / giao cắt.
+# - `gmc_method: None` trên Ultralytics để tránh chạy trùng Optical Flow lần 2:
+#   UAVTracker sẽ tiêm trực tiếp ma trận affine 2x3 từ GlobalMotionEstimator song song (`<= 2 ms`).
+# - `with_reid: False` lúc nạp YAML để không tải mạng `yolo26n-cls.pt`; UAVTracker sẽ tiêm
+#   trực tiếp `_OSNetBoTSORTEncoder` (tái sử dụng 100% OSNet CUDA Graph của Memory Bank, 0 tính trùng).
+
+tracker_type: botsort
+track_high_thresh: 0.30   # Giảm nhiễu cửa kính/phát hiện mờ ở đầu vào
+track_low_thresh: 0.12    # Vẫn giữ tầng ghép 2 tin cậy thấp khi mục tiêu bị che khuất một phần
+new_track_thresh: 0.35    # Chặn vỡ 5,600+ track rác như ByteTrack new_track_thresh=0.22
+track_buffer: 60          # Đệm Kalman 60 frame (~2.0-2.4s @ 25-30 FPS)
+match_thresh: 0.80        # Ngưỡng ghép Hungarian
+fuse_score: True          # Kết hợp độ tin cậy vào ma trận chi phí
+gmc_method: None          # Tái sử dụng GlobalMotionEstimator (WP46.1)
+proximity_thresh: 0.50    # Cổng không gian IoU trước khi ghép ngoại hình
+appearance_thresh: 0.25   # Ngưỡng khoảng cách cosine chuẩn BoT-SORT (1 - cos <= 0.50 -> cos >= 0.50)
+with_reid: False          # Tiêm động bởi UAVTracker -> OSNet CUDA Graph (WP46.2)
+model: auto

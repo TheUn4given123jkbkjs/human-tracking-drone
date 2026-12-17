@@ -253,6 +253,8 @@ class TrackMemory:
         self.tentative_clean_feats: List[Tuple[np.ndarray, float]] = []
         self.tentative_age_frames: int = 0
         self.tentative_ambiguous_logged: bool = False
+        # Tập ID từng đồng thời xuất hiện trong cùng 1 frame -> chắc chắn là người KHÁC (cấm gộp clone!)
+        self.coexisted_ids: set = set()
 
     @property
     def feature_history(self) -> List[np.ndarray]:
@@ -390,8 +392,16 @@ class TrackMemory:
                 s_max = s
                 best_k = idx_p
 
-        # Chốt Inter-Track Margin: nếu mẫu này giống track active KHÁC hơn chính mình -> chặn!
-        if other_active_max_sim > 0.0 and s_max < (other_active_max_sim + inter_margin):
+        # Chốt Inter-Track Margin:
+        # - Khi track đã có >= 3 góc nhìn: đòi hỏi vượt trội hơn track active khác >= inter_margin.
+        # - Khi track còn đói góc nhìn (< 3 prototype) và mẫu sạch cô lập (q >= 0.55): nới lỏng biên
+        #   sang -0.02 (vẫn chặn tuyệt đối nếu giống người khác hơn chính mình > 0.02) để không chết cứng ở 1 góc nhìn (WP45.4).
+        eff_margin = (
+            -0.02
+            if (len(self.prototypes) < 3 and q >= 0.55 and s_max >= (self.proto_min_thresh + 0.05))
+            else inter_margin
+        )
+        if other_active_max_sim > 0.0 and s_max < (other_active_max_sim + eff_margin):
             self._pending_proto = None
             return {
                 "type": "PROTO_REJECT",
@@ -682,6 +692,8 @@ class AppearanceMemoryBank:
         proto_inter_margin: float = DEFAULT_PROTO_INTER_MARGIN,
         proto_consist_sim: Optional[float] = None,
         reid_backend: str = DEFAULT_REID_BACKEND,
+        reid_arch: Optional[str] = None,
+        naive_rgb_black_mask: bool = False,
         border_margin_px: int = DEFAULT_BORDER_MARGIN_PX,
         min_quality_score: float = DEFAULT_MIN_QUALITY_SCORE,
         dormant_grace_sec: float = DEFAULT_DORMANT_GRACE_SEC,
@@ -690,7 +702,11 @@ class AppearanceMemoryBank:
         tentative_max_frames: int = DEFAULT_TENTATIVE_MAX_FRAMES,
         ambiguity_margin: float = DEFAULT_AMBIGUITY_MARGIN,
     ):
-        self.extractor = feature_extractor or AppearanceFeatureExtractor(backend=reid_backend)
+        self.extractor = feature_extractor or AppearanceFeatureExtractor(
+            backend=reid_backend,
+            reid_arch=reid_arch,
+            naive_rgb_black_mask=naive_rgb_black_mask,
+        )
         is_deep = bool(self.extractor.uses_deep_embedding)
 
         self.similarity_thresh = float(
@@ -752,12 +768,17 @@ class AppearanceMemoryBank:
 
         self.id_remap_table: Dict[int, int] = {}
         self.next_canonical_id: int = 1
+        self._next_provisional_id: int = -1
 
         self.active_tracks: Dict[int, TrackMemory] = {}
         self.dormant_tracks: Dict[int, TrackMemory] = {}
         self.lost_tracks: Dict[int, TrackMemory] = {}
 
         self.locked_target_id: Optional[int] = None
+        self._lock_anchor_protos: List[np.ndarray] = []
+        self._lock_post_overlap_watch: int = 0
+        self._lock_swap_streak: Dict[int, int] = {}
+        self.total_lock_swap_recoveries: int = 0
         self._lock = threading.RLock()
 
         self.reacquired_events: deque = deque(maxlen=2000)
@@ -773,12 +794,13 @@ class AppearanceMemoryBank:
         self.total_border_clip_skips: int = 0
         self.total_dormant_recoveries: int = 0
         self.total_ambiguous_skips: int = 0
+        self.total_clone_merges: int = 0
 
     @staticmethod
     def _find_interacting_detections(
         raw_detections: List[Dict[str, Any]],
         iou_thresh: float = 0.10,
-        center_dist_scale: float = 0.85,
+        center_dist_scale: float = 0.60,
     ) -> List[bool]:
         n = len(raw_detections)
         if n <= 1:
@@ -819,7 +841,7 @@ class AppearanceMemoryBank:
                 h_avg = (h1 + h2) / 2.0
                 dx = abs(c1x - c2x)
                 dy = abs(c1y - c2y)
-                if dx < (center_dist_scale * w_avg) and dy < (0.65 * h_avg):
+                if dx < (center_dist_scale * w_avg) and dy < (0.55 * h_avg):
                     interacting[i] = True
                     interacting[j] = True
 
@@ -832,7 +854,7 @@ class AppearanceMemoryBank:
         slicing_mode: Optional[str] = None,
     ) -> float:
         """
-        Tính độ tương đồng lớn nhất của `feat` tới mọi track active KHÁC.
+        Tính độ tương đồng lớn nhất của `feat` tới mọi track active KHÁC (chỉ xét canonical ID > 0).
         Với không gian Deep/Hybrid thống nhất, kiểm tra chéo TOÀN BỘ track active bất kể tư thế!
         """
         if feat is None or feat.size == 0 or len(self.active_tracks) <= 1:
@@ -840,7 +862,7 @@ class AppearanceMemoryBank:
         best = 0.0
         is_unified = self.extractor.uses_deep_embedding or (slicing_mode == "unified")
         for other_id, other_tr in self.active_tracks.items():
-            if other_id == self_cid or other_tr.mean_feature.size != feat.size:
+            if other_id == self_cid or other_id < 0 or other_tr.mean_feature.size != feat.size:
                 continue
             if (not is_unified) and slicing_mode is not None and other_tr.slicing_mode != slicing_mode:
                 continue
@@ -878,19 +900,60 @@ class AppearanceMemoryBank:
             return True
         return False
 
+    def _refresh_lock_anchors_from_track(self, track: TrackMemory):
+        """Khởi tạo/bổ sung Lock-Anchor Gallery từ các prototype sạch nhất của mục tiêu khóa (WP46.3)."""
+        sorted_p = sorted(track.prototypes, key=lambda p: (p.quality_score, p.count), reverse=True)
+        for p in sorted_p:
+            if p.vector.size == 0:
+                continue
+            if len(self._lock_anchor_protos) >= 6:
+                break
+            dup = any(
+                float(np.dot(p.vector, a)) >= 0.88
+                for a in self._lock_anchor_protos
+                if a.size == p.vector.size
+            )
+            if not dup:
+                self._lock_anchor_protos.append(p.vector.copy())
+        if not self._lock_anchor_protos and track.mean_feature.size > 0:
+            self._lock_anchor_protos.append(track.mean_feature.copy())
+
+    def _lock_anchor_sim(self, feat: Optional[np.ndarray]) -> float:
+        if feat is None or feat.size == 0 or not self._lock_anchor_protos:
+            return 0.0
+        best = 0.0
+        for anc in self._lock_anchor_protos:
+            if anc.size == feat.size:
+                s = float(np.dot(feat, anc))
+                if s > best:
+                    best = s
+        return max(0.0, min(1.0, best))
+
     def lock_target(self, target_id: int) -> bool:
         with self._lock:
             canonical_id = self.id_remap_table.get(target_id, target_id)
+            if canonical_id <= 0:
+                return False
             for pool_name, pool in (
                 ("Active", self.active_tracks),
                 ("Dormant", self.dormant_tracks),
                 ("Lost", self.lost_tracks),
             ):
                 if canonical_id in pool:
+                    # Hủy cờ lock cũ nếu chuyển mục tiêu
+                    if self.locked_target_id is not None and self.locked_target_id != canonical_id:
+                        for p_old in (self.active_tracks, self.dormant_tracks, self.lost_tracks):
+                            if self.locked_target_id in p_old:
+                                p_old[self.locked_target_id].is_locked = False
                     self.locked_target_id = canonical_id
-                    pool[canonical_id].is_locked = True
-                    pool[canonical_id].tentative_reid_active = False
-                    print(f"[*] [MemoryBank] ĐÃ KHÓA MỤC TIÊU ({pool_name}): ID #{canonical_id}")
+                    tr = pool[canonical_id]
+                    tr.is_locked = True
+                    tr.tentative_reid_active = False
+                    self._lock_anchor_protos.clear()
+                    self._lock_swap_streak.clear()
+                    self._lock_post_overlap_watch = 0
+                    self._refresh_lock_anchors_from_track(tr)
+                    print(f"[*] [MemoryBank] ĐÃ KHÓA MỤC TIÊU ({pool_name}): ID #{canonical_id} (anchors={len(self._lock_anchor_protos)})")
                     return True
             print(f"[!] [MemoryBank] Không tìm thấy ID #{target_id} để khóa mục tiêu.")
             return False
@@ -903,6 +966,9 @@ class AppearanceMemoryBank:
                         pool[self.locked_target_id].is_locked = False
                 print(f"[*] [MemoryBank] Đã hủy khóa mục tiêu ID #{self.locked_target_id}")
                 self.locked_target_id = None
+                self._lock_anchor_protos.clear()
+                self._lock_swap_streak.clear()
+                self._lock_post_overlap_watch = 0
 
     def process_frame(
         self,
@@ -910,9 +976,188 @@ class AppearanceMemoryBank:
         frame_idx: int,
         raw_detections: List[Dict[str, Any]],
         dt: Optional[float] = None,
+        precomputed_feats: Optional[Dict[Tuple[int, int, int, int], np.ndarray]] = None,
     ) -> List[Dict[str, Any]]:
         with self._lock:
-            return self._process_frame_locked(frame, frame_idx, raw_detections, dt=dt)
+            return self._process_frame_locked(
+                frame, frame_idx, raw_detections, dt=dt, precomputed_feats=precomputed_feats
+            )
+
+    def _promote_provisional_to_canonical(
+        self,
+        prov_cid: int,
+        frame_idx: int,
+        raw_id: Optional[int],
+        frame_events: List[Dict[str, Any]],
+        det_result: Optional[Dict[str, Any]],
+        current_frame_canonical_ids: set,
+    ) -> int:
+        """Thăng cấp một Provisional Hidden ID (< 0) thành canonical ID dương thật khi đã xác nhận độc lập (WP45.1)."""
+        if prov_cid >= 0:
+            return prov_cid
+        tr = self.active_tracks.pop(prov_cid, None)
+        if tr is None:
+            return prov_cid
+        real_cid = self.next_canonical_id
+        self.next_canonical_id += 1
+        tr.track_id = real_cid
+        tr.tentative_reid_active = False
+        tr.tentative_clean_feats.clear()
+        self.active_tracks[real_cid] = tr
+        current_frame_canonical_ids.discard(prov_cid)
+        current_frame_canonical_ids.add(real_cid)
+        for r_k, c_v in list(self.id_remap_table.items()):
+            if c_v == prov_cid:
+                self.id_remap_table[r_k] = real_cid
+        if raw_id is not None:
+            self.id_remap_table[raw_id] = real_cid
+        self.last_promoted_ids.append((int(prov_cid), int(real_cid)))
+        if det_result is not None:
+            det_result["canonical_id"] = real_cid
+            det_result["track_id"] = real_cid
+        frame_events.append(
+            {
+                "type": "NEW_ID",
+                "f": frame_idx,
+                "raw_id": raw_id,
+                "track_id": real_cid,
+                "anchor_frame": tr.first_seen_frame,
+                "detail": f"Xác nhận #{real_cid} từ tạm {prov_cid} (raw#{raw_id}, anchor=f{tr.first_seen_frame}, protos={len(tr.prototypes)})",
+            }
+        )
+        return real_cid
+
+    @staticmethod
+    def _compute_ambiguity_margin(
+        passing: List[Tuple[float, float, int, int, float, float]],
+        all_scores: List[Tuple[float, float, int, float]],
+    ) -> Tuple[float, Optional[int], float]:
+        """
+        Tính biên chênh lệch nhất–nhì mà TUYỆT ĐỐI không tự so với chính `best_lid`
+        (vá triệt để bug `#58 vs #58`, WP45.2).
+        """
+        best_comp, _, best_lid, *_ = passing[0]
+        other_candidates: List[Tuple[float, int]] = [
+            (comp, lid) for (comp, _eff, lid, _anc, _dst, _rt) in passing if lid != best_lid
+        ]
+        if not other_candidates:
+            other_candidates = [
+                (comp, lid)
+                for (comp, eff_s, lid, rt) in all_scores
+                if lid != best_lid and eff_s >= (rt - 0.04)
+            ]
+        if not other_candidates:
+            return 1.0, None, 0.0
+        other_candidates.sort(key=lambda x: x[0], reverse=True)
+        second_score, second_lid = other_candidates[0]
+        return float(best_comp - second_score), int(second_lid), float(second_score)
+
+    def _deduplicate_lost_pool(self, frame_idx: int, frame_events: List[Dict[str, Any]]) -> int:
+        """
+        Gộp các bản sao (clone) của CÙNG 1 người trong `lost_tracks` để triệt tiêu vòng xoáy `REID_AMBIGUOUS`.
+        Bất biến an toàn: TUYỆT ĐỐI KHÔNG gộp 2 ID từng cùng xuất hiện trong cùng 1 frame (`coexisted_ids`),
+        bảo vệ nguyên vẹn 2 người thật mặc đồng phục giống hệt nhau (WP45.2).
+        """
+        if len(self.lost_tracks) < 2:
+            return 0
+        clone_thresh = 0.85 if self.extractor.uses_deep_embedding else 0.90
+        merged_count = 0
+        changed = True
+        while changed and len(self.lost_tracks) >= 2:
+            changed = False
+            ids = sorted(self.lost_tracks.keys())
+            for i in range(len(ids)):
+                id_a = ids[i]
+                tr_a = self.lost_tracks.get(id_a)
+                if tr_a is None or not tr_a.prototypes:
+                    continue
+                for j in range(i + 1, len(ids)):
+                    id_b = ids[j]
+                    tr_b = self.lost_tracks.get(id_b)
+                    if tr_b is None or not tr_b.prototypes:
+                        continue
+                    # Nếu 2 track từng cùng hiện diện đồng thời trong 1 frame -> 2 người khác nhau, CẤM gộp!
+                    if (id_b in tr_a.coexisted_ids) or (id_a in tr_b.coexisted_ids):
+                        continue
+                    if (not self.extractor.uses_deep_embedding) and tr_a.slicing_mode != tr_b.slicing_mode:
+                        continue
+                    max_p_sim = -1.0
+                    for pa in tr_a.prototypes:
+                        for pb in tr_b.prototypes:
+                            if pa.vector.size == pb.vector.size and pa.vector.size > 0:
+                                s = float(np.dot(pa.vector, pb.vector))
+                                if s > max_p_sim:
+                                    max_p_sim = s
+                    mean_sim = (
+                        float(np.dot(tr_a.mean_feature, tr_b.mean_feature))
+                        if (tr_a.mean_feature.size > 0 and tr_a.mean_feature.size == tr_b.mean_feature.size)
+                        else max_p_sim
+                    )
+                    if max_p_sim >= clone_thresh and mean_sim >= (clone_thresh - 0.06):
+                        if tr_b.is_locked and not tr_a.is_locked:
+                            keep_id, drop_id = id_b, id_a
+                        else:
+                            keep_id, drop_id = id_a, id_b
+                        keep_tr = self.lost_tracks[keep_id]
+                        drop_tr = self.lost_tracks.pop(drop_id)
+                        for pb in drop_tr.prototypes:
+                            if len(keep_tr.prototypes) < keep_tr.max_prototypes:
+                                dup = any(
+                                    float(np.dot(pb.vector, pa.vector)) >= keep_tr.proto_dup_thresh
+                                    for pa in keep_tr.prototypes
+                                    if pa.vector.size == pb.vector.size
+                                )
+                                if not dup:
+                                    keep_tr.prototypes.append(pb)
+                        keep_tr.coexisted_ids.update(drop_tr.coexisted_ids)
+                        keep_tr.coexisted_ids.discard(keep_id)
+                        keep_tr.coexisted_ids.discard(drop_id)
+                        if drop_tr.last_seen_frame > keep_tr.last_seen_frame:
+                            keep_tr.last_seen_frame = drop_tr.last_seen_frame
+                            keep_tr.last_bbox = drop_tr.last_bbox
+                            keep_tr.last_center = drop_tr.last_center
+                            keep_tr.last_box_size = drop_tr.last_box_size
+                            keep_tr.last_aspect_ratio = drop_tr.last_aspect_ratio
+                            keep_tr.exited_border = drop_tr.exited_border
+                        keep_tr.lost_elapsed_sec = min(keep_tr.lost_elapsed_sec, drop_tr.lost_elapsed_sec)
+                        keep_tr.lost_frames = min(keep_tr.lost_frames, drop_tr.lost_frames)
+                        keep_tr.hits += drop_tr.hits
+                        for r_k, c_v in list(self.id_remap_table.items()):
+                            if c_v == drop_id:
+                                self.id_remap_table[r_k] = keep_id
+                        for pool in (self.active_tracks, self.dormant_tracks, self.lost_tracks):
+                            for oth in pool.values():
+                                if drop_id in oth.coexisted_ids:
+                                    oth.coexisted_ids.discard(drop_id)
+                                    if oth.track_id != keep_id:
+                                        oth.coexisted_ids.add(keep_id)
+                        self.total_clone_merges += 1
+                        merged_count += 1
+                        frame_events.append(
+                            {
+                                "type": "CLONE_MERGED",
+                                "f": frame_idx,
+                                "track_id": keep_id,
+                                "dropped_id": drop_id,
+                                "sim": round(max_p_sim, 3),
+                                "detail": f"Gộp bản sao #{drop_id}→#{keep_id} trong lost_tracks (max_sim={max_p_sim:.2f}, mean={mean_sim:.2f})",
+                            }
+                        )
+                        changed = True
+                        break
+                if changed:
+                    break
+        return merged_count
+
+    def _pop_waiting_track(self, cid: int) -> Tuple[Optional[TrackMemory], bool]:
+        """Lấy track từ `lost_tracks` (ưu tiên) hoặc `dormant_tracks` (WP45.3)."""
+        tr = self.lost_tracks.pop(cid, None)
+        if tr is not None:
+            return tr, False
+        tr = self.dormant_tracks.pop(cid, None)
+        if tr is not None:
+            return tr, True
+        return None, False
 
     def _score_against_lost_pool(
         self,
@@ -927,19 +1172,29 @@ class AppearanceMemoryBank:
         max_extrap: int,
         frame_diag: float,
         current_frame_canonical_ids: set,
-    ) -> Tuple[List[Tuple[float, float, int, int, float, float]], List[Tuple[float, int]]]:
+        include_dormant: bool = False,
+    ) -> Tuple[List[Tuple[float, float, int, int, float, float]], List[Tuple[float, float, int, float]]]:
         """
-        Chấm điểm một ứng viên (hoặc vector tracklet tentative) với toàn bộ `lost_tracks`.
+        Chấm điểm một ứng viên (hoặc vector tracklet tentative) với `lost_tracks` (và tùy chọn `dormant_tracks`).
         Trả về:
           - `passing`: danh sách `(composite, eff_sim, lost_id, best_anchor, dist, req_thresh)` đạt ngưỡng
-          - `all_scores`: danh sách `(composite, lost_id)` của mọi ứng viên hợp lệ về không gian để kiểm Ambiguity Margin.
+          - `all_scores`: danh sách `(composite, eff_sim, lost_id, req_thresh)` của mọi ứng viên hợp lệ về không gian.
         """
         passing: List[Tuple[float, float, int, int, float, float]] = []
-        all_scores: List[Tuple[float, int]] = []
+        all_scores: List[Tuple[float, float, int, float]] = []
         cand_ar = TrackMemory._calc_aspect_ratio(bbox)
-        prior_lost_alive = bool(had_prior and cid in self.lost_tracks)
+        pool_items: List[Tuple[int, TrackMemory]] = list(self.lost_tracks.items())
+        if include_dormant and self.dormant_tracks:
+            for did, dtr in self.dormant_tracks.items():
+                if did > 0 and did not in self.lost_tracks:
+                    pool_items.append((did, dtr))
+        prior_lost_alive = bool(
+            had_prior and (cid in self.lost_tracks or (include_dormant and cid in self.dormant_tracks))
+        )
 
-        for lost_id, lost_track in self.lost_tracks.items():
+        for lost_id, lost_track in pool_items:
+            if lost_id < 0:
+                continue
             if self.mode == "locked_only" and self.locked_target_id is not None:
                 if lost_id != self.locked_target_id:
                     continue
@@ -1025,7 +1280,7 @@ class AppearanceMemoryBank:
             )
             same_id_bonus = 0.05 if (had_prior and cid == lost_id and not is_border_exit_long) else 0.0
             composite = eff_sim + prox_bonus + same_id_bonus
-            all_scores.append((composite, lost_id))
+            all_scores.append((composite, eff_sim, lost_id, req_thresh))
 
             if eff_sim >= req_thresh:
                 passing.append((composite, eff_sim, lost_id, best_anchor, dist, req_thresh))
@@ -1078,6 +1333,7 @@ class AppearanceMemoryBank:
         frame_idx: int,
         raw_detections: List[Dict[str, Any]],
         dt: Optional[float] = None,
+        precomputed_feats: Optional[Dict[Tuple[int, int, int, int], np.ndarray]] = None,
     ) -> List[Dict[str, Any]]:
         t_reid_start = time.perf_counter()
         step_dt = float(dt) if (dt is not None and dt > 0.0) else (1.0 / self.assumed_fps)
@@ -1127,11 +1383,15 @@ class AppearanceMemoryBank:
         batch_req_indices: List[int] = []
         batch_req_bboxes: List[Tuple[int, int, int, int]] = []
         batch_req_modes: List[Optional[str]] = []
+        batch_req_masks: List[Optional[np.ndarray]] = []
+        all_frame_bboxes: List[Tuple[int, int, int, int]] = [d["bbox"] for d in raw_detections]
 
         for i, det in enumerate(raw_detections):
             raw_id = det["raw_id"]
             bbox = det["bbox"]
             conf = float(det["conf"])
+            det_mask = det.get("mask")
+            mask_vis_ratio = det.get("mask_vis_ratio")
             canonical_id = self.id_remap_table.get(raw_id, raw_id)
             center = ((bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0)
             cand_mode = self.extractor.infer_slicing_mode(bbox)
@@ -1147,6 +1407,10 @@ class AppearanceMemoryBank:
                 border_margin_px=self.border_margin_px,
                 prev_box_size=prev_size,
             )
+            # Nếu YOLO26n-seg báo tỷ lệ pixel thân người < 22% diện tích hộp -> che khuất nặng, bảo vệ Prototype Bank
+            if mask_vis_ratio is not None and mask_vis_ratio < 0.22:
+                q_score = min(q_score, 0.30)
+                q_reason = "mask_occluded"
             is_clean_for_proto = (
                 (not interacting[i])
                 and (not is_border_clipped)
@@ -1193,10 +1457,31 @@ class AppearanceMemoryBank:
                 else:
                     need_extract = True
 
-            if need_extract:
+            pre_vec = None
+            # Khi có Instance Mask thật từ YOLO26n-seg và track cần trích xuất (`need_extract`),
+            # ưu tiên trích đặc trưng SPReID conv5 Mask Pooling sạch thay vì dùng lại vector không mask từ BoT-SORT
+            if (
+                precomputed_feats
+                and (det_mask is None or not need_extract)
+                and (self.extractor.uses_deep_embedding or extract_mode == "unified")
+            ):
+                pre_vec = precomputed_feats.get(bbox)
+                if pre_vec is None:
+                    for k_box, k_vec in precomputed_feats.items():
+                        if (
+                            abs(k_box[0] - bbox[0]) <= 2
+                            and abs(k_box[1] - bbox[1]) <= 2
+                            and abs(k_box[2] - bbox[2]) <= 2
+                            and abs(k_box[3] - bbox[3]) <= 2
+                        ):
+                            pre_vec = k_vec
+                            break
+
+            if need_extract and pre_vec is None:
                 batch_req_indices.append(i)
                 batch_req_bboxes.append(bbox)
                 batch_req_modes.append(extract_mode)
+                batch_req_masks.append(det_mask)
 
             det_meta.append(
                 {
@@ -1213,14 +1498,27 @@ class AppearanceMemoryBank:
                     "q_reason": q_reason,
                     "is_clean": is_clean_for_proto,
                     "ema_locked_now": ema_locked_now,
-                    "need_extract": need_extract,
-                    "feat": None,
+                    "need_extract": need_extract or (pre_vec is not None),
+                    "feat": pre_vec,
+                    "mask": det_mask,
                 }
             )
 
-        # 1 lượt batch forward duy nhất trên GPU cho toàn bộ detection cần trích xuất!
+        # 1 lượt batch forward duy nhất trên GPU cho toàn bộ detection cần trích xuất (kèm instance_masks / neighbor mask)!
         if batch_req_bboxes:
-            batch_feats = self.extractor.extract_batch(frame, batch_req_bboxes, mode_overrides=batch_req_modes)
+            has_masks = any(m_item is not None for m_item in batch_req_masks)
+            try:
+                batch_feats = self.extractor.extract_batch(
+                    frame,
+                    batch_req_bboxes,
+                    mode_overrides=batch_req_modes,
+                    masks=batch_req_masks if has_masks else None,
+                    all_frame_bboxes=all_frame_bboxes,
+                )
+            except TypeError:
+                batch_feats = self.extractor.extract_batch(
+                    frame, batch_req_bboxes, mode_overrides=batch_req_modes
+                )
             for idx_det, vec in zip(batch_req_indices, batch_feats):
                 det_meta[idx_det]["feat"] = vec
             self.total_extractions_performed += len(batch_req_bboxes)
@@ -1284,22 +1582,50 @@ class AppearanceMemoryBank:
                 if p_ev is not None:
                     frame_events.append(p_ev)
 
-                # Tích lũy frame sạch cho tracklet đang chờ Tentative Tracklet Confirmation (WP37.3)
+                # Tích lũy frame sạch cho tracklet đang chờ Tentative Tracklet Confirmation (WP37.3 + WP45.1)
                 if track.tentative_reid_active:
+                    has_clean_proto = any(p.quality_score >= 0.35 for p in track.prototypes) or (
+                        len(track.tentative_clean_feats) > 0
+                    )
                     if track.is_locked or (len(self.lost_tracks) == 0 and len(self.dormant_tracks) == 0):
                         track.tentative_reid_active = False
                         track.tentative_clean_feats.clear()
+                        if canonical_id < 0 and has_clean_proto:
+                            canonical_id = self._promote_provisional_to_canonical(
+                                canonical_id, frame_idx, raw_id, frame_events, None, current_frame_canonical_ids
+                            )
                     else:
                         track.tentative_age_frames += 1
                         if m["is_clean"] and feat is not None and feat.size > 0:
                             track.tentative_clean_feats.append((feat.copy(), m["q_score"]))
-                        if len(track.tentative_clean_feats) >= self.tentative_min_clean and len(self.lost_tracks) > 0:
+                        if len(track.tentative_clean_feats) >= self.tentative_min_clean and (
+                            len(self.lost_tracks) > 0 or any(d > 0 for d in self.dormant_tracks)
+                        ):
                             tentative_ready_indices.append((i, canonical_id))
                         elif track.tentative_age_frames >= max(36, self.tentative_max_frames * 4):
                             track.tentative_reid_active = False
                             track.tentative_clean_feats.clear()
+                            if canonical_id < 0 and has_clean_proto:
+                                canonical_id = self._promote_provisional_to_canonical(
+                                    canonical_id, frame_idx, raw_id, frame_events, None, current_frame_canonical_ids
+                                )
 
                 current_frame_canonical_ids.add(canonical_id)
+                # Cập nhật Lock-Anchor Gallery CHỈ từ frame cô lập cực sạch, KHÔNG sau giao cắt
+                # và PHẢI tương đồng cao (>= 0.65) với anchor hiện có (chống nhiễm độc sau swap, WP46.3)
+                if (
+                    canonical_id == self.locked_target_id
+                    and self._lock_post_overlap_watch == 0
+                    and m["is_clean"]
+                    and m["q_score"] >= 0.70
+                    and feat is not None
+                    and feat.size > 0
+                ):
+                    if len(self._lock_anchor_protos) < 6:
+                        anc_sim = self._lock_anchor_sim(feat) if self._lock_anchor_protos else 1.0
+                        if anc_sim >= 0.65 and anc_sim < 0.88:
+                            self._lock_anchor_protos.append(feat.copy())
+
                 cand_out = {
                     "raw_id": raw_id,
                     "canonical_id": canonical_id,
@@ -1311,6 +1637,7 @@ class AppearanceMemoryBank:
                     "reacquired": False,
                     "sim": 0.0,
                     "feat_extracted": m["need_extract"],
+                    "mask": m["mask"],
                 }
                 candidates.append(cand_out)
                 results[i] = cand_out
@@ -1334,9 +1661,109 @@ class AppearanceMemoryBank:
                     "reacquired": False,
                     "sim": 0.0,
                     "feat_extracted": True,
+                    "mask": m["mask"],
                 }
                 candidates.append(cand)
                 reid_indices.append(i)
+
+        # Bước 1.2: Target-Lock Active Swap Guard (WP46.3) — phát hiện đảo ID thầm lặng của tracker khi 2 người giao cắt
+        if (
+            self.locked_target_id is not None
+            and self.locked_target_id in current_frame_canonical_ids
+            and self._lock_anchor_protos
+        ):
+            locked_det_idx = next(
+                (idx for idx, r in enumerate(results) if r is not None and r["track_id"] == self.locked_target_id),
+                None,
+            )
+            if locked_det_idx is not None:
+                locked_is_inter = bool(interacting[locked_det_idx])
+                if locked_is_inter:
+                    self._lock_post_overlap_watch = 6
+                elif self._lock_post_overlap_watch > 0:
+                    self._lock_post_overlap_watch -= 1
+
+                need_swap_check = locked_is_inter or self._lock_post_overlap_watch > 0 or (frame_idx % 10 == 0)
+                if need_swap_check:
+                    l_res = results[locked_det_idx]
+                    l_box = l_res["bbox"]
+                    l_size = TrackMemory._calc_box_size(l_box)
+                    l_c = l_res["center"]
+                    # Gom các active track lân cận cần kiểm tra ngoại hình
+                    check_indices = [locked_det_idx]
+                    for o_idx, o_res in enumerate(results):
+                        if o_idx == locked_det_idx or o_res is None or o_res["track_id"] <= 0:
+                            continue
+                        dist_o = float(np.hypot(o_res["center"][0] - l_c[0], o_res["center"][1] - l_c[1]))
+                        if dist_o <= max(180.0, 2.8 * l_size):
+                            check_indices.append(o_idx)
+
+                    if len(check_indices) >= 2:
+                        miss_idx = [ci for ci in check_indices if results[ci].get("feat") is None]
+                        if miss_idx:
+                            miss_boxes = [results[ci]["bbox"] for ci in miss_idx]
+                            miss_feats = self.extractor.extract_batch(frame, miss_boxes)
+                            for ci, fv in zip(miss_idx, miss_feats):
+                                results[ci]["feat"] = fv
+
+                        sim_locked = self._lock_anchor_sim(results[locked_det_idx].get("feat"))
+                        best_o_idx = None
+                        best_o_sim = 0.0
+                        for ci in check_indices[1:]:
+                            so = self._lock_anchor_sim(results[ci].get("feat"))
+                            if so > best_o_sim:
+                                best_o_sim = so
+                                best_o_idx = ci
+
+                        low_gate = max(0.52, self.similarity_thresh - 0.06)
+                        high_gate = max(0.62, self.similarity_thresh + 0.02)
+                        if (
+                            best_o_idx is not None
+                            and sim_locked < low_gate
+                            and best_o_sim >= high_gate
+                            and (best_o_sim - sim_locked) >= 0.12
+                        ):
+                            o_cid = int(results[best_o_idx]["track_id"])
+                            streak = self._lock_swap_streak.get(o_cid, 0) + 1
+                            self._lock_swap_streak = {o_cid: streak}
+                            if streak >= 2 or (best_o_sim - sim_locked) >= 0.22:
+                                # Xác nhận đảo ID thầm lặng -> hoán đổi lại ánh xạ raw_id <-> canonical_id!
+                                locked_cid = self.locked_target_id
+                                l_raw = int(results[locked_det_idx]["raw_id"])
+                                o_raw = int(results[best_o_idx]["raw_id"])
+                                self.id_remap_table[o_raw] = locked_cid
+                                self.id_remap_table[l_raw] = o_cid
+                                tr_l = self.active_tracks.get(locked_cid)
+                                tr_o = self.active_tracks.get(o_cid)
+                                if tr_l is not None and tr_o is not None:
+                                    # Cập nhật vị trí đúng lại cho cả 2 track
+                                    tr_l.last_bbox = results[best_o_idx]["bbox"]
+                                    tr_l.last_center = results[best_o_idx]["center"]
+                                    tr_o.last_bbox = results[locked_det_idx]["bbox"]
+                                    tr_o.last_center = results[locked_det_idx]["center"]
+                                results[best_o_idx]["canonical_id"] = locked_cid
+                                results[best_o_idx]["track_id"] = locked_cid
+                                results[best_o_idx]["reacquired"] = True
+                                results[best_o_idx]["sim"] = float(best_o_sim)
+                                results[locked_det_idx]["canonical_id"] = o_cid
+                                results[locked_det_idx]["track_id"] = o_cid
+                                self._lock_swap_streak.clear()
+                                self.total_lock_swap_recoveries += 1
+                                frame_events.append(
+                                    {
+                                        "type": "LOCK_SWAP_RECOVERED",
+                                        "f": frame_idx,
+                                        "track_id": locked_cid,
+                                        "other_id": o_cid,
+                                        "sim": round(float(best_o_sim), 3),
+                                        "detail": (
+                                            f"Phát hiện đảo khóa #{locked_cid}↔#{o_cid} "
+                                            f"(sim_locked={sim_locked:.2f} vs sim_other={best_o_sim:.2f}) -> kéo khóa về đúng chủ!"
+                                        ),
+                                    }
+                                )
+                        else:
+                            self._lock_swap_streak.clear()
 
         # Bước 1.5: Phục hồi im lặng từ `dormant_tracks` (<= 0.35s) để diệt churn `REID_OK` 1–3 frame (WP37.1)
         if reid_indices and self.dormant_tracks:
@@ -1416,9 +1843,11 @@ class AppearanceMemoryBank:
                     remaining_reid.append(idx_pos)
             reid_indices = remaining_reid
 
-        # Bước 2A: Chốt Re-ID cho các Tentative Tracklet đã tích lũy đủ >= 3 frame sạch (WP37.3 + WP37.4)
+        # Bước 2A: Chốt Re-ID cho các Tentative Tracklet đã tích lũy đủ >= 3 frame sạch (WP37.3 + WP45.1/45.2)
+        if len(self.lost_tracks) >= 2:
+            self._deduplicate_lost_pool(frame_idx, frame_events)
         max_extrap = max(15, int(round(1.5 / max(step_dt, 1e-3))))
-        if tentative_ready_indices and self.lost_tracks:
+        if tentative_ready_indices and (self.lost_tracks or any(d > 0 for d in self.dormant_tracks)):
             tent_pairs: List[Tuple[float, float, int, int, int, float, float]] = []
             tent_lookup: Dict[int, Tuple[int, np.ndarray, float]] = {}
 
@@ -1426,7 +1855,6 @@ class AppearanceMemoryBank:
                 prov_tr = self.active_tracks.get(prov_cid)
                 if prov_tr is None or not prov_tr.tentative_clean_feats:
                     continue
-                # Vector đại diện trung bình có trọng số chất lượng của 3..5 frame sạch
                 w_sum = 0.0
                 acc = np.zeros_like(prov_tr.tentative_clean_feats[0][0], dtype=np.float32)
                 for fv, fq in prov_tr.tentative_clean_feats:
@@ -1457,19 +1885,28 @@ class AppearanceMemoryBank:
                     max_extrap=max_extrap,
                     frame_diag=frame_diag,
                     current_frame_canonical_ids=current_frame_canonical_ids,
+                    include_dormant=True,
                 )
 
                 if not passing:
                     if len(prov_tr.tentative_clean_feats) >= self.tentative_max_frames:
                         prov_tr.tentative_reid_active = False
                         prov_tr.tentative_clean_feats.clear()
+                        if prov_cid < 0:
+                            self._promote_provisional_to_canonical(
+                                prov_cid,
+                                frame_idx,
+                                raw_detections[det_idx]["raw_id"],
+                                frame_events,
+                                results[det_idx],
+                                current_frame_canonical_ids,
+                            )
                     continue
 
-                # Kiểm tra Competitive Ambiguity Margin (nhất–nhì) khi >= 2 ứng viên lost cạnh tranh
+                # Kiểm tra Competitive Ambiguity Margin (nhất–nhì, loại trừ chính best_lid — WP45.2)
                 best_rec = passing[0]
-                second_score = all_scores[1][0] if len(all_scores) >= 2 else 0.0
-                margin = best_rec[0] - second_score
-                if len(all_scores) >= 2 and margin < self.ambiguity_margin:
+                margin, second_lid, second_score = self._compute_ambiguity_margin(passing, all_scores)
+                if second_lid is not None and margin < self.ambiguity_margin:
                     self.total_ambiguous_skips += 1
                     if not prov_tr.tentative_ambiguous_logged:
                         prov_tr.tentative_ambiguous_logged = True
@@ -1480,13 +1917,22 @@ class AppearanceMemoryBank:
                                 "track_id": prov_cid,
                                 "detail": (
                                     f"Tạm giữ #{prov_cid} do mơ hồ ứng viên "
-                                    f"(#{best_rec[2]}={best_rec[0]:.2f} vs #{all_scores[1][1]}={second_score:.2f}, margin={margin:.2f}<{self.ambiguity_margin:.2f})"
+                                    f"(#{best_rec[2]}={best_rec[0]:.2f} vs #{second_lid}={second_score:.2f}, margin={margin:.2f}<{self.ambiguity_margin:.2f})"
                                 ),
                             }
                         )
                     if len(prov_tr.tentative_clean_feats) >= self.tentative_max_frames:
                         prov_tr.tentative_reid_active = False
                         prov_tr.tentative_clean_feats.clear()
+                        if prov_cid < 0:
+                            self._promote_provisional_to_canonical(
+                                prov_cid,
+                                frame_idx,
+                                raw_detections[det_idx]["raw_id"],
+                                frame_events,
+                                results[det_idx],
+                                current_frame_canonical_ids,
+                            )
                     continue
 
                 for comp, eff_s, lid, anc, dst, rt in passing:
@@ -1495,11 +1941,16 @@ class AppearanceMemoryBank:
             matched_tent = self._run_hungarian(tent_pairs)
             for _, eff_sim, det_idx, lost_id, best_anchor, dist_px, req_t in matched_tent:
                 prov_cid, q_vec, avg_q = tent_lookup[det_idx]
-                reacq = self.lost_tracks.pop(lost_id, None)
+                reacq, _was_dorm = self._pop_waiting_track(lost_id)
                 prov_tr = self.active_tracks.pop(prov_cid, None)
                 if reacq is None or prov_tr is None:
                     if prov_tr is not None:
                         self.active_tracks[prov_cid] = prov_tr
+                    if reacq is not None:
+                        if _was_dorm:
+                            self.dormant_tracks[lost_id] = reacq
+                        else:
+                            self.lost_tracks[lost_id] = reacq
                     continue
                 current_frame_canonical_ids.discard(prov_cid)
                 raw_id = raw_detections[det_idx]["raw_id"]
@@ -1524,11 +1975,10 @@ class AppearanceMemoryBank:
                 self.active_tracks[lost_id] = reacq
                 self.id_remap_table[raw_id] = lost_id
                 self.last_promoted_ids.append((int(prov_cid), int(lost_id)))
-                # Dọn ánh xạ tạm cũ nếu trùng prov_cid
                 for r_k, c_v in list(self.id_remap_table.items()):
                     if c_v == prov_cid:
                         self.id_remap_table[r_k] = lost_id
-                if prov_cid == self.next_canonical_id - 1 and prov_cid > lost_id:
+                if prov_cid > 0 and prov_cid == self.next_canonical_id - 1 and prov_cid > lost_id:
                     self.next_canonical_id -= 1
 
                 current_frame_canonical_ids.add(lost_id)
@@ -1564,19 +2014,20 @@ class AppearanceMemoryBank:
                     results[det_idx]["sim"] = float(eff_sim)
                     results[det_idx]["matched_proto_frame"] = best_anchor
 
-        # Bước 2B: Khớp Re-ID tức thì CHỈ cho trường hợp tái xuất hiện sạch nội khung (In-Frame Occlusion);
+        # Bước 2B: Khớp Re-ID tức thì cho trường hợp tái xuất hiện sạch nội khung (gồm cả `dormant_tracks`, WP45.3);
         # mọi trường hợp cắt viền / vào từ mép ảnh khi có `exited_border` sẽ đi qua Tentative Confirmation!
         defer_to_tentative: set = set()
-        if reid_indices and self.lost_tracks:
+        has_positive_dormant = any(d > 0 for d in self.dormant_tracks)
+        if reid_indices and (self.lost_tracks or has_positive_dormant):
             candidate_pairs: List[Tuple[float, float, int, int, int, float, float]] = []
             has_border_exited_lost = any(
-                tr.exited_border for lid, tr in self.lost_tracks.items() if lid not in current_frame_canonical_ids
+                tr.exited_border
+                for lid, tr in list(self.lost_tracks.items()) + list(self.dormant_tracks.items())
+                if lid > 0 and lid not in current_frame_canonical_ids
             )
 
             for idx_pos in reid_indices:
                 cand = candidates[idx_pos]
-                # Nếu cùng raw_id từng mang cid đang nằm ở lost_tracks và chớp lại đúng tại chỗ mép cũ
-                # -> giữ nguyên cid không đẻ thêm TENTATIVE_WAIT mới (chống rác ID khi đứng sát mép ảnh)
                 if cand["is_border_clipped"]:
                     cid_p = cand["canonical_id"]
                     if cand["had_prior_remap"] and cid_p in self.lost_tracks and cid_p not in current_frame_canonical_ids:
@@ -1630,22 +2081,24 @@ class AppearanceMemoryBank:
                     max_extrap=max_extrap,
                     frame_diag=frame_diag,
                     current_frame_canonical_ids=current_frame_canonical_ids,
+                    include_dormant=True,
                 )
 
                 if not passing:
-                    if has_border_exited_lost:
+                    # Nếu mẫu sạch ở giữa khung nhưng hoàn toàn khác biệt (max_eff_sim < thresh - 0.12)
+                    # -> xác nhận người mới ngay, tránh đẩy mọi người mới vào TENTATIVE_WAIT suốt 60s!
+                    max_eff_sim = max((eff_s for (_c, eff_s, _l, _rt) in all_scores), default=0.0)
+                    if has_border_exited_lost and max_eff_sim >= (self.similarity_thresh - 0.12):
                         defer_to_tentative.add(idx_pos)
                     continue
 
                 best_rec = passing[0]
                 best_lid = best_rec[2]
-                best_tr = self.lost_tracks.get(best_lid)
-                second_score = all_scores[1][0] if len(all_scores) >= 2 else 0.0
-                margin = best_rec[0] - second_score
+                best_tr = self.lost_tracks.get(best_lid) or self.dormant_tracks.get(best_lid)
+                margin, second_lid, _ = self._compute_ambiguity_margin(passing, all_scores)
 
-                # Nếu người lost đã rời mép (`exited_border`) và có >= 2 lost cạnh tranh, hoặc chưa đủ biên an toàn -> chờ Tentative 3f sạch!
                 if (best_tr is not None and best_tr.exited_border and self.tentative_min_clean > 1) or (
-                    len(all_scores) >= 2 and margin < self.ambiguity_margin
+                    second_lid is not None and margin < self.ambiguity_margin
                 ):
                     defer_to_tentative.add(idx_pos)
                     continue
@@ -1661,7 +2114,7 @@ class AppearanceMemoryBank:
                 prev_mapped = self.id_remap_table.get(raw_id)
                 bbox = cand["bbox"]
 
-                reacquired_track = self.lost_tracks.pop(lost_id, None)
+                reacquired_track, was_dormant = self._pop_waiting_track(lost_id)
                 if reacquired_track is None:
                     continue
                 reacquired_track.exited_border = False
@@ -1764,7 +2217,7 @@ class AppearanceMemoryBank:
                 cand["matched_proto_frame"] = best_anchor
                 results[idx_pos] = cand
 
-        # Tạo track mới (hoặc track tạm Tentative chờ tích lũy 3f sạch) cho các ứng viên chưa khớp
+        # Tạo track mới (hoặc Provisional Hidden ID < 0 cho Tentative — KHÔNG tăng `next_canonical_id`!, WP45.1)
         for idx_pos in reid_indices:
             if results[idx_pos] is not None:
                 continue
@@ -1773,8 +2226,21 @@ class AppearanceMemoryBank:
             bbox = cand["bbox"]
             feat = cand["feat"]
 
-            if (
+            has_waiting_pool = (len(self.lost_tracks) > 0) or any(d > 0 for d in self.dormant_tracks)
+            want_tentative = ((idx_pos in defer_to_tentative) and has_waiting_pool) or (
+                len(self.lost_tracks) == 0
+                and any(d > 0 for d in self.dormant_tracks)
+                and (cand["is_border_clipped"] or not cand["is_clean"])
+            )
+            use_provisional = bool(want_tentative and has_waiting_pool)
+
+            if use_provisional:
+                assigned_id = self._next_provisional_id
+                self._next_provisional_id -= 1
+                self.id_remap_table[raw_id] = assigned_id
+            elif (
                 raw_id in self.id_remap_table
+                and self.id_remap_table[raw_id] > 0
                 and self.id_remap_table[raw_id] not in self.active_tracks
                 and self.id_remap_table[raw_id] not in self.dormant_tracks
                 and self.id_remap_table[raw_id] not in self.lost_tracks
@@ -1801,12 +2267,7 @@ class AppearanceMemoryBank:
             )
             new_track.recent_border_clip = bool(cand["is_border_clipped"])
 
-            # Hỗ trợ cả trường hợp track cũ vừa vào `dormant_tracks` (<= 0.35s) chưa kịp lên `lost_tracks`
-            has_waiting_pool = (len(self.lost_tracks) > 0) or (len(self.dormant_tracks) > 0)
-            want_tentative = ((idx_pos in defer_to_tentative) and len(self.lost_tracks) > 0) or (
-                len(self.lost_tracks) == 0 and len(self.dormant_tracks) > 0 and (cand["is_border_clipped"] or not cand["is_clean"])
-            )
-            if want_tentative and has_waiting_pool:
+            if use_provisional:
                 new_track.tentative_reid_active = True
                 new_track.was_tentative = True
                 new_track.tentative_raw_id = raw_id
@@ -1819,8 +2280,8 @@ class AppearanceMemoryBank:
                         "raw_id": raw_id,
                         "track_id": assigned_id,
                         "detail": (
-                            f"Tạm tạo #{assigned_id} (raw#{raw_id}) chờ {self.tentative_min_clean}f sạch "
-                            f"trước khi đối khớp {len(self.lost_tracks) + len(self.dormant_tracks)} track lost/dormant"
+                            f"Tạm giữ {assigned_id} (raw#{raw_id}) chờ {self.tentative_min_clean}f sạch "
+                            f"trước khi đối khớp {len(self.lost_tracks) + sum(1 for d in self.dormant_tracks if d > 0)} track lost/dormant"
                         ),
                     }
                 )
@@ -1842,6 +2303,17 @@ class AppearanceMemoryBank:
             cand["track_id"] = assigned_id
             results[idx_pos] = cand
 
+        # Ghi nhận quan hệ đồng hiện diện (co-existence) giữa các canonical ID > 0 đang active cùng khung (WP45.2)
+        confirmed_active = [cid for cid in current_frame_canonical_ids if cid > 0 and cid in self.active_tracks]
+        if len(confirmed_active) >= 2:
+            for i_c in range(len(confirmed_active)):
+                ca = confirmed_active[i_c]
+                ta = self.active_tracks[ca]
+                for j_c in range(i_c + 1, len(confirmed_active)):
+                    cb = confirmed_active[j_c]
+                    ta.coexisted_ids.add(cb)
+                    self.active_tracks[cb].coexisted_ids.add(ca)
+
         # Bước 3: Active -> Dormant (nếu dormant_grace_sec > 0) hoặc Lost ngay
         newly_moved_ids = set()
         for aid in list(self.active_tracks.keys()):
@@ -1852,11 +2324,16 @@ class AppearanceMemoryBank:
                 track.exited_border = self._is_exiting_border(track, w_img, h_img)
                 if self.dormant_grace_sec > 0.0:
                     self.dormant_tracks[aid] = track
-                else:
+                elif aid > 0:
                     self.lost_tracks[aid] = track
+                else:
+                    for rid in [r for r, c in self.id_remap_table.items() if c == aid]:
+                        del self.id_remap_table[rid]
+                    continue
                 newly_moved_ids.add(aid)
 
-        # Bước 3.5: Luân chuyển Dormant quá hạn grace (`> 0.35s`) sang `lost_tracks` (hoặc loại bỏ rác 1-2 hit)
+        # Bước 3.5: Luân chuyển Dormant quá hạn grace (`> 0.35s`) sang `lost_tracks` (hoặc loại bỏ rác provisional/1-2 hit)
+        moved_to_lost = False
         for did in list(self.dormant_tracks.keys()):
             if did in newly_moved_ids:
                 continue
@@ -1865,11 +2342,8 @@ class AppearanceMemoryBank:
             dtr.lost_elapsed_sec += step_dt
             if dtr.lost_elapsed_sec > self.dormant_grace_sec + 1e-6:
                 self.dormant_tracks.pop(did, None)
-                # Loại bỏ track tạm cắt viền chưa thu được mẫu sạch, HOẶC track Tentative thoáng qua
-                # chưa kịp tích lũy đủ `tentative_min_clean` frame sạch (như nhiễu 1-2f lúc rời khung)!
-                # Tuyệt đối bảo toàn mọi track đã có đủ frame sạch độc lập.
                 has_clean_proto = any(p.quality_score >= 0.35 for p in dtr.prototypes)
-                is_transient_tentative_glitch = dtr.was_tentative and (
+                is_transient_tentative_glitch = (did < 0 or dtr.was_tentative) and (
                     (dtr.tentative_reid_active and len(dtr.tentative_clean_feats) < self.tentative_min_clean)
                     or dtr.hits <= 3
                     or not has_clean_proto
@@ -1877,13 +2351,35 @@ class AppearanceMemoryBank:
                 if (not dtr.is_locked) and (is_transient_tentative_glitch or (dtr.tentative_reid_active and not has_clean_proto)):
                     for rid in [r for r, c in self.id_remap_table.items() if c == did]:
                         del self.id_remap_table[rid]
-                    if did == self.next_canonical_id - 1 and did > 1:
+                    if did > 0 and did == self.next_canonical_id - 1 and did > 1:
                         self.next_canonical_id -= 1
                     continue
+                target_lid = did
+                if did < 0:
+                    target_lid = self.next_canonical_id
+                    self.next_canonical_id += 1
+                    dtr.track_id = target_lid
+                    for rid in [r for r, c in self.id_remap_table.items() if c == did]:
+                        self.id_remap_table[rid] = target_lid
+                    frame_events.append(
+                        {
+                            "type": "NEW_ID",
+                            "f": frame_idx,
+                            "raw_id": dtr.tentative_raw_id,
+                            "track_id": target_lid,
+                            "anchor_frame": dtr.first_seen_frame,
+                            "detail": f"Chốt #{target_lid} từ tạm {did} trước khi vào lost ({dtr.hits} hits)",
+                        }
+                    )
                 dtr.tentative_reid_active = False
                 dtr.tentative_clean_feats.clear()
-                self.lost_tracks[did] = dtr
-                newly_moved_ids.add(did)
+                self.lost_tracks[target_lid] = dtr
+                newly_moved_ids.add(target_lid)
+                moved_to_lost = True
+
+        # Khử bản sao (clone) ngay khi có track mới vào `lost_tracks` (WP45.2)
+        if moved_to_lost and len(self.lost_tracks) >= 2:
+            self._deduplicate_lost_pool(frame_idx, frame_events)
 
         # Bước 4: Cập nhật đồng hồ mất dấu trong `lost_tracks` và giải phóng track hết hạn
         for lid in list(self.lost_tracks.keys()):
@@ -1945,6 +2441,7 @@ class AppearanceMemoryBank:
     def reset(self):
         with self._lock:
             self.next_canonical_id = 1
+            self._next_provisional_id = -1
             self.id_remap_table.clear()
             self.active_tracks.clear()
             self.dormant_tracks.clear()
@@ -1962,7 +2459,12 @@ class AppearanceMemoryBank:
             self.total_border_clip_skips = 0
             self.total_dormant_recoveries = 0
             self.total_ambiguous_skips = 0
+            self.total_clone_merges = 0
+            self.total_lock_swap_recoveries = 0
             self.locked_target_id = None
+            self._lock_anchor_protos.clear()
+            self._lock_swap_streak.clear()
+            self._lock_post_overlap_watch = 0
 
     def get_summary(self) -> Dict[str, Any]:
         with self._lock:
@@ -1980,7 +2482,9 @@ class AppearanceMemoryBank:
                 "total_dormant_recoveries": self.total_dormant_recoveries,
                 "total_border_clip_skips": self.total_border_clip_skips,
                 "total_ambiguous_skips": self.total_ambiguous_skips,
-                "active_tracks_count": len(self.active_tracks),
+                "total_clone_merges": self.total_clone_merges,
+                "total_lock_swap_recoveries": self.total_lock_swap_recoveries,
+                "active_tracks_count": sum(1 for k in self.active_tracks if k > 0),
                 "dormant_tracks_count": len(self.dormant_tracks),
                 "lost_tracks_count": len(self.lost_tracks),
                 "total_prototypes": total_protos,

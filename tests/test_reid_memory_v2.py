@@ -300,10 +300,11 @@ def test_tentative_promotion_clears_hold_ghost_and_dormant_boundary_recovery():
     mb.process_frame(frame, 6, [], dt=dt)
     assert 1 in mb.dormant_tracks and 1 not in mb.lost_tracks
 
-    # Frame 7: raw_id mới (#20) xuất hiện sát mép trái (cắt viền) đúng lúc #1 đang dormant -> PHẢI vào TENTATIVE_WAIT!
+    # Frame 7: raw_id mới (#20) xuất hiện sát mép trái (cắt viền) đúng lúc #1 đang dormant -> PHẢI vào TENTATIVE_WAIT với ID tạm âm (không tăng next_canonical_id)!
     out7 = mb.process_frame(frame, 7, [{"raw_id": 20, "bbox": (4, 100, 120, 450), "conf": 0.85}], dt=dt)
     prov_id = out7[0]["track_id"]
-    assert prov_id == 2
+    assert prov_id < 0
+    assert mb.next_canonical_id == 2
     assert any(e["type"] == "TENTATIVE_WAIT" for e in mb.last_frame_events)
     stab.update(7, [{"track_id": prov_id, "bbox": out7[0]["bbox"], "conf": 0.85}], dt=dt, frame_shape=(480, 640))
 
@@ -323,7 +324,8 @@ def test_tentative_promotion_clears_hold_ghost_and_dormant_boundary_recovery():
             retired_ids=retired,
         )
 
-    assert (2, 1) in promoted, f"Phải hợp nhất track tạm #2 về #1 sau khi #1 chuyển từ dormant sang lost: {promoted}"
+    assert (prov_id, 1) in promoted, f"Phải hợp nhất track tạm {prov_id} về #1 sau khi #1 chuyển từ dormant sang lost: {promoted}"
+    assert mb.next_canonical_id == 2, f"Track tạm không được làm rò next_canonical_id: {mb.next_canonical_id}"
     stab_ids = [d["track_id"] for d in last_stab]
     assert stab_ids == [1], f"Bóng [HOLD] của #2 phải biến mất hoàn toàn sau khi hợp nhất về #1: {stab_ids}"
 

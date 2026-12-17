@@ -43,10 +43,12 @@ class GlobalMotionEstimator:
         self.max_corners = int(max_corners)
         self._prev_gray: Optional[np.ndarray] = None
         self._prev_shape: Optional[Tuple[int, int]] = None
+        self.last_affine_full: np.ndarray = np.eye(2, 3, dtype=np.float32)
 
     def reset(self):
         self._prev_gray = None
         self._prev_shape = None
+        self.last_affine_full = np.eye(2, 3, dtype=np.float32)
 
     def _build_bg_mask(
         self,
@@ -90,6 +92,7 @@ class GlobalMotionEstimator:
         if self._prev_gray is None or self._prev_shape != (fh, fw):
             self._prev_gray = cur
             self._prev_shape = (fh, fw)
+            self.last_affine_full = np.eye(2, 3, dtype=np.float32)
             return 0.0, 0.0, 1.0
 
         prev = self._prev_gray
@@ -156,6 +159,20 @@ class GlobalMotionEstimator:
 
         dx = float(dx_s) * (fw / float(self.work_w))
         dy = float(dy_s) * (fh / float(self.work_h))
+        # Quy đổi ma trận affine 2x3 sang hệ tọa độ khung gốc để chia sẻ cho BoT-SORT (0 ms chạy trùng, WP46.1)
+        sx_inv = fw / float(self.work_w)
+        sy_inv = fh / float(self.work_h)
+        m_full = np.array(
+            [
+                [float(M[0, 0]), float(M[0, 1]) * (sx_inv / sy_inv), float(M[0, 2]) * sx_inv],
+                [float(M[1, 0]) * (sy_inv / sx_inv), float(M[1, 1]), float(M[1, 2]) * sy_inv],
+            ],
+            dtype=np.float32,
+        )
+        if np.all(np.isfinite(m_full)):
+            self.last_affine_full = m_full
+        else:
+            self.last_affine_full = np.eye(2, 3, dtype=np.float32)
         return dx, dy, quality
 
 

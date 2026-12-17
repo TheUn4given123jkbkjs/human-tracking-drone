@@ -152,6 +152,12 @@
         <label><span data-i="modelLabel">Mô hình AI</span>
           <select id="modelSelect"></select>
         </label>
+        <label style="grid-column:1/-1"><span data-i="reidArchLabel">Re-ID Backbone</span>
+          <select id="reidArchSelect">
+            <option value="osnet_ain_x1_0">osnet_ain_x1_0 (High Accuracy)</option>
+            <option value="osnet_x0_25">osnet_x0_25 (Ultra Light)</option>
+          </select>
+        </label>
       </div>
       <div class="fields" id="sourceExtraRow" style="margin-top:.6rem">
         <label id="videoSelectWrap" style="grid-column:1/-1" hidden><span data-i="videoFileLabel">Tệp video mẫu</span>

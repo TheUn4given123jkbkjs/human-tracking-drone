@@ -164,7 +164,8 @@ class BBoxTelemetryStore:
             self._occ_ff_events += occ_ff_this
             self._spike_events += sp_this
             for tid in tracks_snap:
-                self._track_hits[tid] = self._track_hits.get(tid, 0) + 1
+                if tid > 0:
+                    self._track_hits[tid] = self._track_hits.get(tid, 0) + 1
             self._meta.update({
                 "state": status_meta.get("state", "live"),
                 "model": status_meta.get("model", self._meta["model"]),
