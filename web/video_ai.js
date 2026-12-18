@@ -51,6 +51,17 @@ function syncRtspHostFromDrone(host) {
   }
 }
 
+const MODEL_I18N = {yolo26n_seg_uav: 'mdlSegUav', yolo26n_seg: 'mdlSegCoco', yolo26n_merged: 'mdlBoxUav'};
+
+function syncModelOptionLabels() {
+  const sel = $('modelSelect');
+  if (!sel) return;
+  for (const opt of sel.options) {
+    const key = MODEL_I18N[opt.value];
+    opt.textContent = key ? t(key) : opt.value;
+  }
+}
+
 async function loadOptions() {
   if (location.protocol === 'file:') return;
   try {
@@ -59,9 +70,10 @@ async function loadOptions() {
       const mData = await mRes.json();
       const sel = $('modelSelect');
       sel.replaceChildren();
-      for (const m of (mData.models || ['yolo26n_seg', 'yolo26n_merged'])) {
+      for (const m of (mData.models || ['yolo26n_seg_uav', 'yolo26n_seg', 'yolo26n_merged'])) {
         const opt = document.createElement('option');
-        opt.value = m; opt.textContent = m;
+        opt.value = m;
+        opt.textContent = MODEL_I18N[m] ? t(MODEL_I18N[m]) : m;
         if (m === mData.default) opt.selected = true;
         sel.append(opt);
       }
@@ -94,6 +106,7 @@ async function loadOptions() {
 }
 
 function updateCamera() {
+  syncModelOptionLabels();
   const hasFrame = state.mode === 'live' && state.streamActive && ['live', 'hold', 'waiting', 'minimized'].includes(state.cameraState);
   $('video').hidden = !hasFrame;
   $('video').classList.toggle('clickable', state.mode === 'live' && state.cameraState === 'live' && state.streamActive);
@@ -130,7 +143,7 @@ function buildSourcePayload() {
   return {
     source_type: sourceType,
     source,
-    model: $('modelSelect').value || 'yolo26n_seg',
+    model: $('modelSelect').value || 'yolo26n_seg_uav',
     reid_arch: ($('reidArchSelect') && $('reidArchSelect').value) || 'osnet_ain_x1_0',
     use_memory: $('useMemory').checked,
     record: $('recordVideo').checked
@@ -287,6 +300,7 @@ function applyVideoFit(val, persist = true) {
 }
 
 function openVideoAiModal() {
+  syncModelOptionLabels();
   syncSourceInputs();
   $('videoAiDialog').showModal();
 }

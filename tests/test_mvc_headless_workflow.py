@@ -77,8 +77,7 @@ def test_mvc_one_way_ast_dependency_boundary_and_code_limits():
         *sorted((ROOT / "src").rglob("*.py")),
         ROOT / "launch_dashboard.py",
         ROOT / "track_drone.py",
-        ROOT / "scripts" / "package_handoff.py",
-        ROOT / "scripts" / "analyze_bbox_stability.py",
+        *sorted((ROOT / "scripts").glob("*.py")),
     ]
     sloc_violations = []
     fn_violations = []

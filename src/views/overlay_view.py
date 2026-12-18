@@ -37,7 +37,7 @@ class TrackingVisualizer:
         locked_id: Optional[int] = None,
     ) -> np.ndarray:
         """Vẽ bảng đo lường Telemetry HUD nhỏ gọn góc trên bên trái (chỉ trộn đúng vùng ROI)."""
-        hud_w, hud_h = 220, 84
+        hud_w, hud_h = 228, 84
         fh, fw = frame.shape[:2]
         x2, y2 = min(fw, 10 + hud_w), min(fh, 10 + hud_h)
         if x2 > 10 and y2 > 10:
@@ -46,7 +46,7 @@ class TrackingVisualizer:
             cv2.addWeighted(overlay, 0.70, roi, 0.30, 0, roi)
         cv2.rectangle(frame, (10, 10), (10 + hud_w, 10 + hud_h), (0, 180, 220), 1)
 
-        cv2.putText(frame, f"{model_name[:14]} | {tracker_name.upper()}", (16, 26),
+        cv2.putText(frame, f"{model_name[:16]} | {tracker_name.upper()}", (16, 26),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1)
         cv2.putText(frame, f"FPS: {fps:4.1f} | Inf: {inference_ms:4.1f}ms", (16, 44),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 120), 1)

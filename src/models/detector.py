@@ -150,7 +150,9 @@ class UAVDetector:
         try:
             return sum(p.numel() for p in self.model.model.parameters())
         except Exception:
-            return 9465567 if "yolo26s" in self.model_name else 2533886
+            if "yolo26s" in self.model_name:
+                return 9465567
+            return 3082751 if "seg" in self.model_name else 2533886
 
     def _run_with_precision_fallback(
         self,

@@ -175,7 +175,6 @@ class UAVTracker:
         gain = min(float(mh) / float(fh), float(mw) / float(fw))
         pad_x = (float(mw) - float(fw) * gain) * 0.5
         pad_y = (float(mh) - float(fh) * gain) * 0.5
-        is_u8_tensor = isinstance(m_data, torch.Tensor) and m_data.dtype == torch.uint8
 
         roi_masks: List[Optional[np.ndarray]] = []
         vis_ratios: List[Optional[float]] = []
@@ -187,7 +186,7 @@ class UAVTracker:
             patch_src = m_data[idx, my1:my2, mx1:mx2]
             patch = patch_src.detach().cpu().numpy() if isinstance(patch_src, torch.Tensor) else np.asarray(patch_src)
             if patch.size >= 4:
-                scale = (1.0 / 255.0) if (is_u8_tensor or float(patch.max()) > 1.5) else 1.0
+                scale = (1.0 / 255.0) if float(patch.max()) > 1.5 else 1.0
                 roi_masks.append(patch)
                 vis_ratios.append(float(patch.mean()) * scale)
             else:

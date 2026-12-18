@@ -12,12 +12,13 @@ OUTPUTS_ROOT = Path("outputs")
 DEFAULT_OUTPUT_DIR = OUTPUTS_ROOT / "videos"
 DEFAULT_TELEMETRY_DIR = OUTPUTS_ROOT / "telemetry"
 
-# Mô hình mặc định (Mask-First: YOLO26n-seg Native NMS-Free; giữ yolo26n_merged fallback cho UAV cao độ)
-DEFAULT_MODEL = (
-    "yolo26n_seg"
-    if (PROJECT_ROOT / "models" / "yolo26n_seg" / "weights" / "best.pt").is_file()
-    else "yolo26n_merged"
-)
+# Mô hình mặc định (Ưu tiên 3 tầng: UAV Seg chuyên biệt -> COCO Seg Mask-First -> UAV BBox fallback)
+if (PROJECT_ROOT / "models" / "yolo26n_seg_uav" / "weights" / "best.pt").is_file():
+    DEFAULT_MODEL = "yolo26n_seg_uav"
+elif (PROJECT_ROOT / "models" / "yolo26n_seg" / "weights" / "best.pt").is_file():
+    DEFAULT_MODEL = "yolo26n_seg"
+else:
+    DEFAULT_MODEL = "yolo26n_merged"
 
 # Cấu hình Tracker có sẵn (mặc định BoT-SORT hợp nhất GMC + OSNet Re-ID; giữ ByteTrack cho đối chứng)
 _BYTETRACK_UAV_CFG = PROJECT_ROOT / "configs" / "bytetrack_uav.yaml"
