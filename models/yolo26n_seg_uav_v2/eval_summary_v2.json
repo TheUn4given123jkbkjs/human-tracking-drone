@@ -1,0 +1,304 @@
+{
+  "best_pt_path": "/content/drive/MyDrive/human_tracking_drone/models/yolo26n_seg_uav_v2/weights/best.pt",
+  "best_pt_size_bytes": 6633613,
+  "best_pt_sha256": "b5bcdde52d7683fc458afc756a6390a031fb2cc1d6c1d7ae566c479cf545277c",
+  "ultralytics_version": "8.4.249",
+  "albumentations_version": "2.0.8",
+  "torch_version": "2.14.1+cu130",
+  "gpu_name": "NVIDIA L4",
+  "head_type": "Segment26",
+  "nc": 1,
+  "num_parameters": 3082751,
+  "overlap_mask": false,
+  "visdrone_disjoint_val_images": 419,
+  "split_integrity_manifest_v2": {
+    "total_train_images": 22509,
+    "expected_train_images": 22550,
+    "pair2_core_oblique_boost_pct": 10.0,
+    "holdout_counts": {
+      "visdrone_val_440": 440,
+      "pdestre_val_773": 773,
+      "coco_val2017": 5000,
+      "pair4_sar_val": 185,
+      "uav_adverse_val": 290
+    },
+    "holdout_sha256_leakage": 0,
+    "holdout_dhash_le4_leakage": 1,
+    "holdout_dhash_le4_quarantine": [
+      "pair1_coco/p1_full_body_000000363991"
+    ],
+    "cross_pair_sha256_duplicates": 0,
+    "cross_pair_dhash_le6_duplicates": 0,
+    "cross_pair_dhash_le6_reencode_jitter_pct": 0.0,
+    "cross_pair_audit_matrix": {
+      "pair1_coco__vs__pair2_oblique": {
+        "sha256_overlap": 0,
+        "dhash_le6_overlap": 0
+      },
+      "pair1_coco__vs__pair3_highalt": {
+        "sha256_overlap": 0,
+        "dhash_le6_overlap": 0
+      },
+      "pair1_coco__vs__pair4_sar": {
+        "sha256_overlap": 0,
+        "dhash_le6_overlap": 0
+      },
+      "pair1_coco__vs__pair5_adverse": {
+        "sha256_overlap": 0,
+        "dhash_le6_overlap": 0
+      },
+      "pair2_oblique__vs__pair3_highalt": {
+        "sha256_overlap": 0,
+        "dhash_le6_overlap": 0
+      },
+      "pair2_oblique__vs__pair4_sar": {
+        "sha256_overlap": 0,
+        "dhash_le6_overlap": 0
+      },
+      "pair2_oblique__vs__pair5_adverse": {
+        "sha256_overlap": 0,
+        "dhash_le6_overlap": 0
+      },
+      "pair3_highalt__vs__pair4_sar": {
+        "sha256_overlap": 0,
+        "dhash_le6_overlap": 0
+      },
+      "pair3_highalt__vs__pair5_adverse": {
+        "sha256_overlap": 0,
+        "dhash_le6_overlap": 0
+      },
+      "pair4_sar__vs__pair5_adverse": {
+        "sha256_overlap": 0,
+        "dhash_le6_overlap": 0
+      }
+    },
+    "per_pair_viewpoint_summary": {
+      "pair1_coco": {
+        "images": 5459,
+        "boxes_images": 5184,
+        "bbox_h_norm_median": 0.516,
+        "aspect_ratio_median": 1.7805,
+        "p1_p2_boundary_pct": 8.26,
+        "p2_p3_boundary_pct": 10.46
+      },
+      "pair2_oblique": {
+        "images": 6050,
+        "boxes_images": 6050,
+        "bbox_h_norm_median": 0.0794,
+        "aspect_ratio_median": 2.221,
+        "p1_p2_boundary_pct": 13.62,
+        "p2_p3_boundary_pct": 7.09
+      },
+      "pair3_highalt": {
+        "images": 5500,
+        "boxes_images": 5500,
+        "bbox_h_norm_median": 0.0505,
+        "aspect_ratio_median": 1.7585,
+        "p1_p2_boundary_pct": 4.62,
+        "p2_p3_boundary_pct": 10.64
+      },
+      "pair4_sar": {
+        "images": 3500,
+        "boxes_images": 3500,
+        "bbox_h_norm_median": 0.0542,
+        "aspect_ratio_median": 0.9333,
+        "p1_p2_boundary_pct": 0.06,
+        "p2_p3_boundary_pct": 0.86
+      },
+      "pair5_adverse": {
+        "images": 2000,
+        "boxes_images": 2000,
+        "bbox_h_norm_median": 0.2275,
+        "aspect_ratio_median": 2.1482,
+        "p1_p2_boundary_pct": 19.95,
+        "p2_p3_boundary_pct": 5.0
+      }
+    }
+  },
+  "label_quality_audit_v2": [
+    {
+      "stratum": "pair1_coco",
+      "passed": true,
+      "files": 5458,
+      "quarantined": 1,
+      "neutralized_boxes": 0,
+      "polygons": 14318,
+      "real_poly_pct": 100.0,
+      "fb12_count": 0,
+      "box_iou_mean": 0.9981,
+      "box_iou_p05": 0.9888,
+      "major_ret_mean": 0.9998,
+      "solidity_mean": 0.7525,
+      "self_intersections": 0,
+      "neighbor_bleed_violations": 0,
+      "low_solidity_violations": 0,
+      "qc_png": "/content/drive/MyDrive/human_tracking_drone/data/v2_blocks/manifests/audit_reports/v3_strict/qc_pair1_coco_18cards_v3.png"
+    },
+    {
+      "stratum": "pair2_oblique",
+      "passed": true,
+      "files": 4508,
+      "quarantined": 1542,
+      "neutralized_boxes": 1147,
+      "polygons": 41528,
+      "real_poly_pct": 100.0,
+      "fb12_count": 0,
+      "box_iou_mean": 0.85,
+      "box_iou_p05": 0.7203,
+      "major_ret_mean": 0.9787,
+      "solidity_mean": 0.8478,
+      "self_intersections": 0,
+      "neighbor_bleed_violations": 0,
+      "low_solidity_violations": 0,
+      "qc_png": "/content/drive/MyDrive/human_tracking_drone/data/v2_blocks/manifests/audit_reports/v3_strict/qc_pair2_oblique_18cards_v3.png"
+    },
+    {
+      "stratum": "pair3_highalt",
+      "passed": true,
+      "files": 3318,
+      "quarantined": 2182,
+      "neutralized_boxes": 1130,
+      "polygons": 27198,
+      "real_poly_pct": 100.0,
+      "fb12_count": 0,
+      "box_iou_mean": 0.8468,
+      "box_iou_p05": 0.7215,
+      "major_ret_mean": 0.9685,
+      "solidity_mean": 0.8651,
+      "self_intersections": 0,
+      "neighbor_bleed_violations": 0,
+      "low_solidity_violations": 0,
+      "qc_png": "/content/drive/MyDrive/human_tracking_drone/data/v2_blocks/manifests/audit_reports/v3_strict/qc_pair3_highalt_18cards_v3.png"
+    },
+    {
+      "stratum": "pair4_sar",
+      "passed": true,
+      "files": 2306,
+      "quarantined": 1194,
+      "neutralized_boxes": 2380,
+      "polygons": 21623,
+      "real_poly_pct": 100.0,
+      "fb12_count": 0,
+      "box_iou_mean": 0.8276,
+      "box_iou_p05": 0.6523,
+      "major_ret_mean": 0.9436,
+      "solidity_mean": 0.8577,
+      "self_intersections": 0,
+      "neighbor_bleed_violations": 0,
+      "low_solidity_violations": 0,
+      "qc_png": "/content/drive/MyDrive/human_tracking_drone/data/v2_blocks/manifests/audit_reports/v3_strict/qc_pair4_sar_18cards_v3.png"
+    },
+    {
+      "stratum": "pair5_adverse",
+      "passed": true,
+      "files": 1745,
+      "quarantined": 255,
+      "neutralized_boxes": 227,
+      "polygons": 6009,
+      "real_poly_pct": 100.0,
+      "fb12_count": 0,
+      "box_iou_mean": 0.8157,
+      "box_iou_p05": 0.6357,
+      "major_ret_mean": 0.9502,
+      "solidity_mean": 0.8129,
+      "self_intersections": 0,
+      "neighbor_bleed_violations": 0,
+      "low_solidity_violations": 0,
+      "qc_png": "/content/drive/MyDrive/human_tracking_drone/data/v2_blocks/manifests/audit_reports/v3_strict/qc_pair5_adverse_18cards_v3.png"
+    }
+  ],
+  "benchmark_4way_5domain": [
+    {
+      "model": "COCO_yolo26n_seg",
+      "has_segmentation": true,
+      "num_parameters": 3126280,
+      "vd440_box_map50": 35.5,
+      "vd440_box_map": 14.44,
+      "vd440_box_recall": 34.9,
+      "vd_disjoint_box_map50": 35.2,
+      "pd773_box_map50": 76.08,
+      "pd773_box_map": 44.19,
+      "pd773_box_recall": 68.31,
+      "coco5k_box_map50": 74.87,
+      "coco5k_box_recall": 65.54,
+      "sar4_box_map50": 4.08,
+      "adv5_box_map50": 57.22,
+      "vd440_mask_map50": 29.66,
+      "pd773_mask_map50": 72.23,
+      "coco5k_mask_map50": 72.72,
+      "sar4_mask_map50": 4.17,
+      "adv5_mask_map50": 52.57,
+      "inference_ms": 1.4,
+      "nms_calls": 0
+    },
+    {
+      "model": "UAV_BBox_yolo26n_merged",
+      "has_segmentation": false,
+      "num_parameters": 2533886,
+      "vd440_box_map50": 57.38,
+      "vd440_box_map": 27.64,
+      "vd440_box_recall": 58.55,
+      "vd_disjoint_box_map50": 56.58,
+      "pd773_box_map50": 87.21,
+      "pd773_box_map": 53.52,
+      "pd773_box_recall": 86.05,
+      "coco5k_box_map50": 14.39,
+      "coco5k_box_recall": 18.55,
+      "sar4_box_map50": 6.94,
+      "adv5_box_map50": 22.55,
+      "vd440_mask_map50": null,
+      "pd773_mask_map50": null,
+      "coco5k_mask_map50": null,
+      "sar4_mask_map50": null,
+      "adv5_mask_map50": null,
+      "inference_ms": 0.96,
+      "nms_calls": 0
+    },
+    {
+      "model": "UAV_Seg_v1_yolo26n",
+      "has_segmentation": true,
+      "num_parameters": 3082751,
+      "vd440_box_map50": 55.76,
+      "vd440_box_map": 25.55,
+      "vd440_box_recall": 53.46,
+      "vd_disjoint_box_map50": 55.05,
+      "pd773_box_map50": 86.1,
+      "pd773_box_map": 49.59,
+      "pd773_box_recall": 84.39,
+      "coco5k_box_map50": 15.3,
+      "coco5k_box_recall": 18.91,
+      "sar4_box_map50": 8.88,
+      "adv5_box_map50": 27.13,
+      "vd440_mask_map50": 42.46,
+      "pd773_mask_map50": 83.42,
+      "coco5k_mask_map50": 14.61,
+      "sar4_mask_map50": 11.17,
+      "adv5_mask_map50": 27.19,
+      "inference_ms": 1.39,
+      "nms_calls": 0
+    },
+    {
+      "model": "UAV_Seg_v2_yolo26n",
+      "has_segmentation": true,
+      "num_parameters": 3082751,
+      "vd440_box_map50": 49.31,
+      "vd440_box_map": 22.39,
+      "vd440_box_recall": 45.48,
+      "vd_disjoint_box_map50": 48.4,
+      "pd773_box_map50": 86.44,
+      "pd773_box_map": 50.82,
+      "pd773_box_recall": 83.82,
+      "coco5k_box_map50": 64.15,
+      "coco5k_box_recall": 56.47,
+      "sar4_box_map50": 34.55,
+      "adv5_box_map50": 61.46,
+      "vd440_mask_map50": 39.43,
+      "pd773_mask_map50": 83.89,
+      "coco5k_mask_map50": 62.52,
+      "sar4_mask_map50": 30.43,
+      "adv5_mask_map50": 58.8,
+      "inference_ms": 1.37,
+      "nms_calls": 0
+    }
+  ]
+}

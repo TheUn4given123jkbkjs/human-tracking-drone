@@ -19,6 +19,7 @@ INCLUDE_FILES = [
     "launch_dashboard.py",
     "track_drone.py",
     "scripts/open_g3.cmd",
+    "models/yolo26n_seg_uav_v2/weights/best.pt",
     "models/yolo26n_seg_uav/weights/best.pt",
     "models/yolo26n_seg/weights/best.pt",
     "models/yolo26n_merged/weights/best.pt",

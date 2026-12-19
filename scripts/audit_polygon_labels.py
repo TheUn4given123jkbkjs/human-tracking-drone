@@ -1,9 +1,9 @@
 """
 Bộ Kiểm Định Chất Lượng Nhãn Đầu Vào `YOLO-Seg Polygon vs Human GT BBox` (`scripts/audit_polygon_labels.py`).
-Đối chiếu trực tiếp 1-1 trên 100% tệp nhãn giữa Polygon và nhãn Human GT BBox gốc trước khi Train:
-1. Kiểm định bảo toàn số lượng & nhãn lớp (`0` rơi nhãn, `0` lệch `cls_id`, `0` dòng lỗi token chẵn/ngắn).
-2. Nhận diện tất định `O(1)` mặt nạ `SAM2 Real` vs `FB12 Ellipse Fallback` để chống "Pass ảo 100% Fallback".
-3. Đo độ khớp `segments2boxes(polygon)` vs `Human GT BBox` (`BoxIoU`, `major/minor retention`, `center_shift`, `-% BG`).
+Đối chiếu trực tiếp 1-1 trên 100% tệp nhãn giữa Polygon và nhãn Human GT BBox gốc trước khi Train (`WP58` + `WP64`):
+1. Kiểm định bảo toàn số lượng & nhãn lớp (`0` rơi nhãn, `0` lệch `cls_id`, `0` dòng lỗi token, `0` vượt biên).
+2. Kiểm định tô-pô & chống lem Verifier: `0` cạnh tự cắt (`self_intersecting_polygons`), `solidity >= sàn`, `bleed <= 0.10`.
+3. Nhận diện tất định `O(1)` mặt nạ `SAM2 Real` vs `FB12 Ellipse Fallback` kèm ngưỡng sàn theo 5 tầng dữ liệu (`STRATUM_AUDIT_FLOORS`).
 4. Xuất bảng thẻ trực quan 3 hàng (`SAMPLE-SAM` / `CROWD-ADJ` vẽ cả hộp người cạnh / `MIN-IoU` khử trùng chuỗi).
 """
 
@@ -25,6 +25,12 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from scripts.sam2_gt_to_polygon import bbox_iou_xyxy, build_inscribed_polygon, parse_yolo_gt_boxes
+from scripts.sam2_verifier_gates import (
+    STRATUM_AUDIT_FLOORS,
+    compute_neighbor_bleed_ratio,
+    has_self_intersection,
+    polygon_solidity,
+)
 
 
 def _polygon_area_norm(pts: np.ndarray) -> float:
@@ -72,19 +78,31 @@ def _parse_seg_file(seg_path: Path) -> Tuple[List[Tuple[int, np.ndarray, np.ndar
 def _audit_single_pair(
     gt_items: Sequence[Tuple[int, np.ndarray, np.ndarray]],
     seg_items: Sequence[Tuple[int, np.ndarray, np.ndarray]],
-) -> Tuple[List[Dict[str, float]], bool, int]:
-    """Đối khớp 1-1 từng cặp `(GT BBox, Polygon)`, kiểm tra `cls_id` và phân loại `SAM2 Real` vs `FB12`."""
+    min_solidity: float = 0.45,
+    max_neighbor_bleed: float = 0.10,
+    check_bleed: bool = True,
+) -> Tuple[List[Dict[str, float]], bool, Dict[str, int]]:
+    """Đối khớp 1-1 từng cặp `(GT BBox, Polygon)`, đo tô-pô, độ đặc, lem lân cận và phân loại `SAM2 Real` vs `FB12`."""
+    errs = {"cls_mismatch": 0, "self_intersect": 0, "low_solidity": 0, "bleed_violations": 0}
     if len(gt_items) != len(seg_items):
-        return [], False, 0
+        return [], False, errs
     records: List[Dict[str, float]] = []
-    cls_mismatch = 0
     gt_boxes_n = [g[1] for g in gt_items]
     for idx, ((gt_cls, gt_n, gt_p), (seg_cls, poly_n, pbox_n)) in enumerate(zip(gt_items, seg_items)):
         if gt_cls != seg_cls:
-            cls_mismatch += 1
+            errs["cls_mismatch"] += 1
         gw, gh = max(1e-6, float(gt_n[2] - gt_n[0])), max(1e-6, float(gt_n[3] - gt_n[1]))
         pw, ph = max(0.0, float(pbox_n[2] - pbox_n[0])), max(0.0, float(pbox_n[3] - pbox_n[1]))
         is_fb12 = (len(poly_n) == 12) and bool(np.allclose(poly_n, build_inscribed_polygon(gt_n, 12), atol=5e-4))
+        self_x = has_self_intersection(poly_n)
+        sol = polygon_solidity(poly_n)
+        bleed = compute_neighbor_bleed_ratio(poly_n, gt_n, gt_boxes_n, idx) if (check_bleed and not is_fb12) else 0.0
+        if self_x:
+            errs["self_intersect"] += 1
+        if (not is_fb12) and sol < min_solidity:
+            errs["low_solidity"] += 1
+        if check_bleed and (not is_fb12) and bleed > max_neighbor_bleed:
+            errs["bleed_violations"] += 1
         has_adj = any(m != idx and bbox_iou_xyxy(gt_n, other) > 0.02 for m, other in enumerate(gt_boxes_n))
         dx = abs(0.5 * float(pbox_n[0] + pbox_n[2]) - 0.5 * float(gt_n[0] + gt_n[2])) / gw
         dy = abs(0.5 * float(pbox_n[1] + pbox_n[3]) - 0.5 * float(gt_n[1] + gt_n[3])) / gh
@@ -97,13 +115,15 @@ def _audit_single_pair(
                 "major_ratio": (ph / gh) if gh >= gw else (pw / gw),
                 "center_shift": math.hypot(dx, dy),
                 "fill_ratio": _polygon_area_norm(poly_n) / max(1e-9, gw * gh),
+                "solidity": sol,
+                "neighbor_bleed": bleed,
                 "vertices": float(len(poly_n)),
                 "min_side_px": min(float(gt_p[2] - gt_p[0]), float(gt_p[3] - gt_p[1])),
                 "is_sam_real": 0.0 if is_fb12 else 1.0,
                 "has_neighbor": 1.0 if has_adj else 0.0,
             }
         )
-    return records, True, cls_mismatch
+    return records, True, errs
 
 
 def _compute_scale_breakdown(sides: np.ndarray, fills: np.ndarray) -> Dict[str, Any]:
@@ -116,41 +136,73 @@ def _compute_scale_breakdown(sides: np.ndarray, fills: np.ndarray) -> Dict[str, 
     return out
 
 
+def _evaluate_gate_failures(
+    counts: Dict[str, int],
+    n_elig: int,
+    sam_elig_pct: float,
+    has_rows: bool,
+    mean_iou: float,
+    p05_iou: float,
+    mean_maj: float,
+    floors: Dict[str, float],
+    require_zero_fb12: bool = False,
+    n_fb12: int = 0,
+) -> List[str]:
+    """Đánh giá toàn bộ điều kiện chặn cứng của cổng Verifier."""
+    failures: List[str] = []
+    hard_zero_keys = (
+        "count_mismatch_files",
+        "class_mismatch_instances",
+        "invalid_token_lines",
+        "out_of_bounds_vertices",
+        "self_intersecting_polygons",
+        "low_solidity_polygons",
+        "neighbor_bleed_violations",
+    )
+    for err_key in hard_zero_keys:
+        if counts.get(err_key, 0) > 0:
+            failures.append(f"{err_key}={counts[err_key]}")
+    if require_zero_fb12 and n_fb12 > 0:
+        failures.append(f"fb12_ovals_forbidden={n_fb12}")
+    if has_rows and mean_iou < floors["min_iou_mean"]:
+        failures.append(f"box_iou_mean={mean_iou}<{floors['min_iou_mean']}")
+    if has_rows and p05_iou < floors["min_iou_p05"]:
+        failures.append(f"box_iou_p05={p05_iou}<{floors['min_iou_p05']}")
+    if has_rows and mean_maj < floors["min_major_mean"]:
+        failures.append(f"major_retention_mean={mean_maj}<{floors['min_major_mean']}")
+    if n_elig >= 5 and sam_elig_pct < floors["min_sam_pct"]:
+        failures.append(f"sam_eligible_accept_pct={sam_elig_pct}%<{floors['min_sam_pct']}%")
+    return failures
+
+
 def _summarize_metrics(
     counts: Dict[str, int],
     rows: Sequence[Dict[str, float]],
-    min_sam_eligible_pct: float = 50.0,
+    floors: Dict[str, float],
+    stratum: str,
+    require_zero_fb12: bool = False,
 ) -> Dict[str, Any]:
     """Tổng hợp thống kê `Polygon vs GT-BBox`, tách bạch `SAM2 Real` vs `FB12` & phán quyết `passed`."""
     arr = lambda k: (np.asarray([r[k] for r in rows], dtype=np.float32) if rows else np.zeros(0, dtype=np.float32))
     ious, h_rat, w_rat, maj_rat = arr("iou"), arr("h_ratio"), arr("w_ratio"), arr("major_ratio")
-    c_shf, fills, verts, sides, is_sam = arr("center_shift"), arr("fill_ratio"), arr("vertices"), arr("min_side_px"), arr("is_sam_real")
+    c_shf, fills, sols, bleeds = arr("center_shift"), arr("fill_ratio"), arr("solidity"), arr("neighbor_bleed")
+    verts, sides, is_sam = arr("vertices"), arr("min_side_px"), arr("is_sam_real")
 
     sam_mask = is_sam > 0.5
     elig_mask = sides >= 16.0
-    n_tot = max(1, len(rows))
-    n_elig = int(np.sum(elig_mask))
-    n_sam = int(np.sum(sam_mask))
+    n_tot, n_elig, n_sam = max(1, len(rows)), int(np.sum(elig_mask)), int(np.sum(sam_mask))
+    n_fb12 = int(np.sum(~sam_mask)) if rows else 0
     sam_elig_pct = round(100.0 * float(np.sum(sam_mask & elig_mask)) / max(1, n_elig), 2) if n_elig > 0 else 100.0
     mean_iou = round(float(np.mean(ious)), 4) if ious.size else 1.0
     p05_iou = round(float(np.percentile(ious, 5.0)), 4) if ious.size else 1.0
     mean_maj = round(float(np.mean(maj_rat)), 4) if maj_rat.size else 1.0
 
-    failures: List[str] = []
-    for err_key in ("count_mismatch_files", "class_mismatch_instances", "invalid_token_lines", "out_of_bounds_vertices"):
-        if counts[err_key] > 0:
-            failures.append(f"{err_key}={counts[err_key]}")
-    if ious.size > 0 and mean_iou < 0.75:
-        failures.append(f"box_iou_mean={mean_iou}<0.75")
-    if ious.size > 0 and p05_iou < 0.60:
-        failures.append(f"box_iou_p05={p05_iou}<0.60")
-    if maj_rat.size > 0 and mean_maj < 0.80:
-        failures.append(f"major_retention_mean={mean_maj}<0.80")
-    if n_elig >= 5 and sam_elig_pct < min_sam_eligible_pct:
-        failures.append(f"sam_eligible_accept_pct={sam_elig_pct}%<{min_sam_eligible_pct}%")
-
+    failures = _evaluate_gate_failures(
+        counts, n_elig, sam_elig_pct, ious.size > 0, mean_iou, p05_iou, mean_maj, floors, require_zero_fb12, n_fb12
+    )
     sam_bg_cut = round(max(0.0, (1.0 - float(np.mean(fills[sam_mask]))) * 100.0), 2) if n_sam > 0 else 0.0
     return {
+        "stratum": stratum,
         "passed": len(failures) == 0,
         "failures": failures,
         **counts,
@@ -177,6 +229,9 @@ def _summarize_metrics(
         },
         "polygon_geometry": {
             "fill_ratio_mean": round(float(np.mean(fills)), 4) if fills.size else 0.0,
+            "solidity_mean": round(float(np.mean(sols)), 4) if sols.size else 1.0,
+            "solidity_p05": round(float(np.percentile(sols, 5.0)), 4) if sols.size else 1.0,
+            "max_neighbor_bleed": round(float(np.max(bleeds)), 4) if bleeds.size else 0.0,
             "avg_bg_removed_inside_bbox_pct": round(max(0.0, (1.0 - float(np.mean(fills))) * 100.0), 2) if fills.size else 0.0,
             "vertices_median": round(float(np.percentile(verts, 50.0)), 1) if verts.size else 0.0,
             "by_uav_scale": _compute_scale_breakdown(sides, fills),
@@ -266,30 +321,66 @@ def render_bbox_vs_polygon_audit_png(
     cv2.imwrite(str(out_png), np.vstack([banner, grid]))
 
 
+def _collect_file_cards(
+    im_p: Path,
+    gt_p: Path,
+    idx_f: int,
+    total_files: int,
+    gt_items: Sequence[Tuple[int, np.ndarray, np.ndarray]],
+    seg_items: Sequence[Tuple[int, np.ndarray, np.ndarray]],
+    pair_rows: Sequence[Dict[str, float]],
+    rep_cards: List[Any],
+    crowd_cards: List[Any],
+    low_by_seq: Dict[str, Any],
+    used_images: Optional[set[str]] = None,
+) -> None:
+    """Thu thập mẫu thẻ `SAMPLE`, `CROWD` và `MIN-IoU` phân tầng trung thực (<= 1 thẻ/ảnh, hiện cả FB12 nếu có)."""
+    all_gt_n = [g[1] for g in gt_items]
+    seq_key = gt_p.stem.rsplit("_f", 1)[0] if "_f" in gt_p.stem else gt_p.stem.split("_")[0]
+    img_key = im_p.name
+    for k, r in enumerate(pair_rows):
+        tag_kind = "SAM" if r["is_sam_real"] > 0.5 else "FB12"
+        nbs = [all_gt_n[m] for m in range(len(all_gt_n)) if m != k]
+        if (used_images is None or img_key not in used_images) and len(rep_cards) < 6 and r["min_side_px"] >= 14.0 and (idx_f % max(1, total_files // 6) == 0) and k == len(pair_rows) // 2:
+            rep_cards.append((im_p, gt_items[k][1], seg_items[k][1], seg_items[k][2], nbs, r["iou"], r["fill_ratio"], f"SAMPLE[{tag_kind}]"))
+            if used_images is not None:
+                used_images.add(img_key)
+        elif (used_images is None or img_key not in used_images) and len(crowd_cards) < 6 and r["has_neighbor"] > 0.5:
+            crowd_cards.append((im_p, gt_items[k][1], seg_items[k][1], seg_items[k][2], nbs, r["iou"], r["fill_ratio"], f"CROWD[{tag_kind}]"))
+            if used_images is not None:
+                used_images.add(img_key)
+        if seq_key not in low_by_seq or r["iou"] < low_by_seq[seq_key][5]:
+            low_by_seq[seq_key] = (im_p, gt_items[k][1], seg_items[k][1], seg_items[k][2], nbs, r["iou"], r["fill_ratio"], f"MIN-IoU[{tag_kind}]")
+
+
 def audit_polygon_vs_bbox_dirs(
     images_dir: Path,
     gt_box_labels_dir: Path,
     seg_labels_dir: Path,
     out_png: Optional[Path] = None,
     default_wh: Tuple[int, int] = (1920, 1080),
-    min_sam_eligible_pct: float = 50.0,
+    min_sam_eligible_pct: Optional[float] = None,
+    stratum: str = "default",
+    max_neighbor_bleed: float = 0.10,
+    require_zero_fb12: bool = False,
 ) -> Dict[str, Any]:
     """Đối chiếu 100% tệp nhãn Polygon trong `seg_labels_dir` với nhãn GT BBox gốc trong `gt_box_labels_dir`."""
+    if stratum not in STRATUM_AUDIT_FLOORS:
+        raise ValueError(f"Stratum kiểm định không hợp lệ '{stratum}'. Hỗ trợ: {sorted(STRATUM_AUDIT_FLOORS)}")
+    floors = dict(STRATUM_AUDIT_FLOORS[stratum])
+    if min_sam_eligible_pct is not None:
+        floors["min_sam_pct"] = float(min_sam_eligible_pct)
+
     gt_files = sorted(gt_box_labels_dir.glob("*.txt"))
-    rows: List[Dict[str, float]] = []
-    rep_cards: List[Any] = []
-    crowd_cards: List[Any] = []
-    low_by_seq: Dict[str, Any] = {}
+    rows, rep_cards, crowd_cards, low_by_seq = [], [], [], {}
+    used_qc_imgs: set[str] = set()
     counts = {
-        "files_audited": len(gt_files),
-        "gt_unique_boxes": 0,
-        "gt_duplicate_boxes_removed": 0,
-        "seg_total_polygons": 0,
-        "count_mismatch_files": 0,
-        "class_mismatch_instances": 0,
-        "invalid_token_lines": 0,
-        "out_of_bounds_vertices": 0,
+        "files_audited": len(gt_files), "gt_unique_boxes": 0, "gt_duplicate_boxes_removed": 0,
+        "seg_total_polygons": 0, "count_mismatch_files": 0, "class_mismatch_instances": 0,
+        "invalid_token_lines": 0, "out_of_bounds_vertices": 0, "self_intersecting_polygons": 0,
+        "low_solidity_polygons": 0, "neighbor_bleed_violations": 0,
     }
+    check_bleed = stratum != "pair1_coco"
 
     for idx_f, gt_p in enumerate(gt_files):
         im_p = images_dir / f"{gt_p.stem}.jpg"
@@ -304,31 +395,23 @@ def audit_polygon_vs_bbox_dirs(
         counts["gt_unique_boxes"] += len(gt_items)
         counts["seg_total_polygons"] += len(seg_items)
 
-        pair_rows, ok, cls_err = _audit_single_pair(gt_items, seg_items)
-        counts["class_mismatch_instances"] += cls_err
+        pair_rows, ok, errs = _audit_single_pair(
+            gt_items, seg_items, min_solidity=floors["min_solidity"], max_neighbor_bleed=max_neighbor_bleed, check_bleed=check_bleed
+        )
+        counts["class_mismatch_instances"] += errs["cls_mismatch"]
+        counts["self_intersecting_polygons"] += errs["self_intersect"]
+        counts["low_solidity_polygons"] += errs["low_solidity"]
+        counts["neighbor_bleed_violations"] += errs["bleed_violations"]
         if not ok:
             counts["count_mismatch_files"] += 1
             continue
         rows.extend(pair_rows)
-        if out_png is None or not im_p.is_file() or not pair_rows:
-            continue
-
-        all_gt_n = [g[1] for g in gt_items]
-        seq_key = gt_p.stem.rsplit("_f", 1)[0] if "_f" in gt_p.stem else gt_p.stem.split("_")[0]
-        for k, r in enumerate(pair_rows):
-            nbs = [all_gt_n[m] for m in range(len(all_gt_n)) if m != k]
-            src_lbl = "SAM" if r["is_sam_real"] > 0.5 else "FB12"
-            if len(rep_cards) < 6 and r["is_sam_real"] > 0.5 and r["min_side_px"] >= 18.0 and (idx_f % max(1, len(gt_files) // 6) == 0) and k == len(pair_rows) // 2:
-                rep_cards.append((im_p, gt_items[k][1], seg_items[k][1], seg_items[k][2], nbs, r["iou"], r["fill_ratio"], f"SAMPLE[{src_lbl}]"))
-            elif len(crowd_cards) < 6 and r["has_neighbor"] > 0.5 and r["is_sam_real"] > 0.5:
-                crowd_cards.append((im_p, gt_items[k][1], seg_items[k][1], seg_items[k][2], nbs, r["iou"], r["fill_ratio"], "CROWD[SAM]"))
-            if r["is_sam_real"] > 0.5 and (seq_key not in low_by_seq or r["iou"] < low_by_seq[seq_key][5]):
-                low_by_seq[seq_key] = (im_p, gt_items[k][1], seg_items[k][1], seg_items[k][2], nbs, r["iou"], r["fill_ratio"], "MIN-IoU[SAM]")
+        if out_png is not None and im_p.is_file() and pair_rows:
+            _collect_file_cards(im_p, gt_p, idx_f, len(gt_files), gt_items, seg_items, pair_rows, rep_cards, crowd_cards, low_by_seq, used_qc_imgs)
 
     if out_png is not None:
-        low_cards = sorted(low_by_seq.values(), key=lambda x: x[5])[:6]
-        render_bbox_vs_polygon_audit_png(rep_cards[:6] + crowd_cards[:6] + low_cards, out_png)
-    return _summarize_metrics(counts, rows, min_sam_eligible_pct=min_sam_eligible_pct)
+        render_bbox_vs_polygon_audit_png(rep_cards[:6] + crowd_cards[:6] + sorted(low_by_seq.values(), key=lambda x: x[5])[:6], out_png)
+    return _summarize_metrics(counts, rows, floors, stratum, require_zero_fb12=require_zero_fb12)
 
 
 def main() -> None:
@@ -336,11 +419,12 @@ def main() -> None:
     parser.add_argument("--images", type=Path, required=True, help="Thư mục ảnh.")
     parser.add_argument("--gt-box-labels", type=Path, required=True, help="Thư mục nhãn Human GT BBox gốc.")
     parser.add_argument("--seg-labels", type=Path, required=True, help="Thư mục nhãn YOLO-Seg Polygon cần kiểm định.")
+    parser.add_argument("--stratum", type=str, default="default", choices=sorted(STRATUM_AUDIT_FLOORS), help="Tầng kiểm định.")
     parser.add_argument("--out-json", type=Path, default=None, help="Đường dẫn lưu báo cáo JSON.")
     parser.add_argument("--out-png", type=Path, default=None, help="Đường dẫn lưu ảnh đối chiếu GT-BBox vs Polygon.")
     args = parser.parse_args()
 
-    report = audit_polygon_vs_bbox_dirs(args.images, args.gt_box_labels, args.seg_labels, out_png=args.out_png)
+    report = audit_polygon_vs_bbox_dirs(args.images, args.gt_box_labels, args.seg_labels, out_png=args.out_png, stratum=args.stratum)
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")

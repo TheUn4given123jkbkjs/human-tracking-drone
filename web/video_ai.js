@@ -51,7 +51,7 @@ function syncRtspHostFromDrone(host) {
   }
 }
 
-const MODEL_I18N = {yolo26n_seg_uav: 'mdlSegUav', yolo26n_seg: 'mdlSegCoco', yolo26n_merged: 'mdlBoxUav'};
+const MODEL_I18N = {yolo26n_seg_uav_v2: 'mdlSegUavV2', yolo26n_seg_uav: 'mdlSegUav', yolo26n_seg: 'mdlSegCoco', yolo26n_merged: 'mdlBoxUav'};
 
 function syncModelOptionLabels() {
   const sel = $('modelSelect');
@@ -70,7 +70,7 @@ async function loadOptions() {
       const mData = await mRes.json();
       const sel = $('modelSelect');
       sel.replaceChildren();
-      for (const m of (mData.models || ['yolo26n_seg_uav', 'yolo26n_seg', 'yolo26n_merged'])) {
+      for (const m of (mData.models || ['yolo26n_seg_uav_v2', 'yolo26n_seg_uav', 'yolo26n_seg', 'yolo26n_merged'])) {
         const opt = document.createElement('option');
         opt.value = m;
         opt.textContent = MODEL_I18N[m] ? t(MODEL_I18N[m]) : m;
@@ -143,7 +143,7 @@ function buildSourcePayload() {
   return {
     source_type: sourceType,
     source,
-    model: $('modelSelect').value || 'yolo26n_seg_uav',
+    model: $('modelSelect').value || 'yolo26n_seg_uav_v2',
     reid_arch: ($('reidArchSelect') && $('reidArchSelect').value) || 'osnet_ain_x1_0',
     use_memory: $('useMemory').checked,
     record: $('recordVideo').checked

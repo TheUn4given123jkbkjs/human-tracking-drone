@@ -12,8 +12,10 @@ OUTPUTS_ROOT = Path("outputs")
 DEFAULT_OUTPUT_DIR = OUTPUTS_ROOT / "videos"
 DEFAULT_TELEMETRY_DIR = OUTPUTS_ROOT / "telemetry"
 
-# Mô hình mặc định (Ưu tiên 3 tầng: UAV Seg chuyên biệt -> COCO Seg Mask-First -> UAV BBox fallback)
-if (PROJECT_ROOT / "models" / "yolo26n_seg_uav" / "weights" / "best.pt").is_file():
+# Mô hình mặc định (Ưu tiên 4 tầng: UAV Seg Đa góc nhìn v2 -> UAV Seg v1 -> COCO Seg Mask-First -> UAV BBox fallback)
+if (PROJECT_ROOT / "models" / "yolo26n_seg_uav_v2" / "weights" / "best.pt").is_file():
+    DEFAULT_MODEL = "yolo26n_seg_uav_v2"
+elif (PROJECT_ROOT / "models" / "yolo26n_seg_uav" / "weights" / "best.pt").is_file():
     DEFAULT_MODEL = "yolo26n_seg_uav"
 elif (PROJECT_ROOT / "models" / "yolo26n_seg" / "weights" / "best.pt").is_file():
     DEFAULT_MODEL = "yolo26n_seg"
