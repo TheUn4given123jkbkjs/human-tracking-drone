@@ -19,10 +19,13 @@ data/processed/
 *.tar
 *.tar.gz
 
-# Cache của Ultralytics & Checkpoints phụ (giữ lại toàn bộ các file best.pt)
+# Cache của Ultralytics, ảnh batch chẩn đoán & Checkpoints phụ (giữ lại toàn bộ các file best.pt & biểu đồ .svg/.csv)
 Ultralytics/
 *.pt
 !**/best.pt
+models/**/val_batch*.jpg
+models/**/train_batch*.jpg
+models/**/labels*.jpg
 
 # Output runs & video tạm
 runs/

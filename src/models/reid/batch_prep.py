@@ -1,0 +1,175 @@
+"""
+Tầng Model — Tuyển chọn Active Winner, Chấm điểm Chất lượng Crop & Trích xuất Batch Đặc trưng Re-ID.
+Chứa chốt bảo vệ `from_unmasked_cache` chặn vector không mask từ BoT-SORT lọt vào Prototype Bank.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Tuple
+import numpy as np
+
+from src.models.geometry import bbox_center
+from src.models.reid.crop_quality import compute_crop_quality
+from src.models.reid.prototype_gallery import TrackMemory
+
+
+def select_active_winners(mb: Any, raw_detections: List[Dict[str, Any]]) -> Dict[int, int]:
+    """Chặn tuyệt đối 2 `raw_id` cùng ánh xạ về 1 `canonical_id` trong cùng 1 frame."""
+    winners: Dict[int, int] = {}
+    for i, det in enumerate(raw_detections):
+        cid = mb.id_remap_table.get(det["raw_id"], det["raw_id"])
+        if cid not in mb.active_tracks:
+            continue
+        if cid not in winners:
+            winners[cid] = i
+            continue
+        tr = mb.active_tracks[cid]
+        prev_i = winners[cid]
+        c_prev, c_cur = bbox_center(raw_detections[prev_i]["bbox"]), bbox_center(det["bbox"])
+        d_prev = float(np.hypot(c_prev[0] - tr.last_center[0], c_prev[1] - tr.last_center[1]))
+        d_cur = float(np.hypot(c_cur[0] - tr.last_center[0], c_cur[1] - tr.last_center[1]))
+        if (d_cur < d_prev - 1e-3) or (
+            abs(d_cur - d_prev) <= 1e-3 and float(det["conf"]) > float(raw_detections[prev_i]["conf"])
+        ):
+            winners[cid] = i
+    return winners
+
+
+def should_extract_active(
+    mb: Any, cid: int, track: TrackMemory, frame_idx: int, is_clean: bool, ema_locked: bool
+) -> bool:
+    if track.tentative_reid_active and is_clean and (len(mb.lost_tracks) > 0 or len(mb.dormant_tracks) > 0):
+        return True
+    if ema_locked:
+        return False
+    if not mb.adaptive_extraction:
+        return True
+    if cid == mb.locked_target_id:
+        return (frame_idx - track.last_feat_frame) >= max(1, mb.feature_update_interval // 2)
+    if track.hits < 3 or track._pending_proto is not None:
+        return True
+    if (frame_idx % mb.feature_update_interval == 0) and (
+        (frame_idx - track.last_feat_frame) >= max(1, mb.feature_update_interval - 1)
+    ):
+        return True
+    return (frame_idx - track.last_feat_frame) >= (mb.feature_update_interval * 2)
+
+
+def lookup_precomputed_feat(
+    precomputed_feats: Dict[Tuple[int, int, int, int], np.ndarray],
+    bbox: Tuple[int, int, int, int],
+) -> Optional[np.ndarray]:
+    vec = precomputed_feats.get(bbox)
+    if vec is not None:
+        return vec
+    for k_box, k_vec in precomputed_feats.items():
+        if isinstance(k_box, (tuple, list)) and len(k_box) >= 4 and all(abs(k_box[k] - bbox[k]) <= 2 for k in range(4)):
+            return k_vec
+    return None
+
+
+def _build_single_candidate(
+    mb: Any,
+    frame: np.ndarray,
+    frame_idx: int,
+    idx: int,
+    det: Dict[str, Any],
+    is_interacting: bool,
+    active_winners: Dict[int, int],
+    precomputed_feats: Optional[Dict[Tuple[int, int, int, int], np.ndarray]],
+) -> Tuple[Dict[str, Any], bool]:
+    raw_id, bbox, conf = det["raw_id"], det["bbox"], float(det["conf"])
+    det_mask, vis_ratio = det.get("mask"), det.get("mask_vis_ratio")
+    cid = mb.id_remap_table.get(raw_id, raw_id)
+    is_active_win = (cid in mb.active_tracks) and (active_winners.get(cid) == idx)
+    prev_size = mb.active_tracks[cid].last_box_size if is_active_win else 0.0
+
+    q_score, is_clipped, _ = compute_crop_quality(
+        frame, bbox, conf=conf, is_interacting=is_interacting,
+        min_conf=mb.proto_clean_conf, border_margin_px=mb.border_margin_px, prev_box_size=prev_size,
+    )
+    if vis_ratio is not None and vis_ratio < 0.22:
+        q_score = min(q_score, 0.30)
+    is_clean = (not is_interacting) and (not is_clipped) and (conf >= mb.proto_clean_conf) and (q_score >= mb.min_quality_score)
+
+    cand_mode = mb.extractor.infer_slicing_mode(bbox)
+    ema_locked = False
+    if is_active_win:
+        tr = mb.active_tracks[cid]
+        ema_locked = (not is_clean) and (tr.mean_feature.size > 0)
+        need_extract = should_extract_active(mb, cid, tr, frame_idx, is_clean, ema_locked)
+        extract_mode = "unified" if mb.extractor.uses_deep_embedding else (tr.slicing_mode if tr.hits >= 3 else cand_mode)
+    else:
+        need_extract = not (is_clipped and len(mb.lost_tracks) > 0 and len(mb.dormant_tracks) == 0)
+        extract_mode = cand_mode
+
+    pre_vec = None
+    from_unmasked_cache = False
+    if (
+        precomputed_feats
+        and (det_mask is None or not need_extract)
+        and not (det_mask is None and is_interacting and need_extract)
+        and (mb.extractor.uses_deep_embedding or extract_mode == "unified")
+    ):
+        pre_vec = lookup_precomputed_feat(precomputed_feats, bbox)
+        if pre_vec is not None and det_mask is not None:
+            from_unmasked_cache = True
+
+    is_dup_active = (not is_active_win) and (cid in mb.active_tracks)
+    cand = {
+        "idx": idx, "raw_id": raw_id, "bbox": bbox, "conf": conf,
+        "canonical_id": -1 if is_dup_active else cid,
+        "track_id": -1 if is_dup_active else cid,
+        "had_prior_remap": False if is_dup_active else (raw_id in mb.id_remap_table),
+        "center": bbox_center(bbox), "slicing_mode": cand_mode, "extract_mode": extract_mode,
+        "is_active_win": is_active_win, "q_score": q_score, "is_border_clipped": is_clipped,
+        "is_clean": is_clean, "is_interacting": is_interacting, "ema_locked_now": ema_locked,
+        "feat": pre_vec, "from_unmasked_cache": from_unmasked_cache,
+        "feat_by_mode": {cand_mode: pre_vec} if pre_vec is not None else {},
+        "reacquired": False, "sim": 0.0,
+        "feat_extracted": (need_extract or pre_vec is not None) if is_active_win else True,
+        "mask": det_mask,
+    }
+    return cand, (need_extract and pre_vec is None)
+
+
+def prepare_and_extract_batch(
+    mb: Any,
+    frame: np.ndarray,
+    frame_idx: int,
+    raw_detections: List[Dict[str, Any]],
+    interacting: List[bool],
+    active_winners: Dict[int, int],
+    precomputed_feats: Optional[Dict[Tuple[int, int, int, int], np.ndarray]],
+) -> List[Dict[str, Any]]:
+    cands: List[Dict[str, Any]] = []
+    req_idx: List[int] = []
+    req_boxes: List[Tuple[int, int, int, int]] = []
+    req_modes: List[Optional[str]] = []
+    req_masks: List[Optional[np.ndarray]] = []
+    all_boxes = [d["bbox"] for d in raw_detections]
+
+    for i, det in enumerate(raw_detections):
+        cand, should_queue = _build_single_candidate(
+            mb, frame, frame_idx, i, det, interacting[i], active_winners, precomputed_feats
+        )
+        cands.append(cand)
+        if should_queue:
+            req_idx.append(i)
+            req_boxes.append(cand["bbox"])
+            req_modes.append(cand["extract_mode"])
+            req_masks.append(cand["mask"])
+
+    if req_boxes:
+        has_masks = any(m_item is not None for m_item in req_masks)
+        batch_feats = mb.extractor.extract_batch(
+            frame, req_boxes, mode_overrides=req_modes,
+            masks=req_masks if has_masks else None, all_frame_bboxes=all_boxes,
+        )
+        for idx_det, vec in zip(req_idx, batch_feats):
+            cands[idx_det]["feat"] = vec
+            cands[idx_det]["from_unmasked_cache"] = False
+            cands[idx_det]["feat_by_mode"][cands[idx_det]["slicing_mode"]] = vec
+        mb.total_extractions_performed += len(req_boxes)
+    mb.total_extractions_skipped += max(0, len(raw_detections) - len(req_boxes))
+    return cands

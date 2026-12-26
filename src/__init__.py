@@ -1,22 +1,38 @@
-from src.config import TRACKER_REGISTRY, DEFAULT_MODEL, MODELS_DIR
-from src.metrics import TrackingMetrics
-from src.detector import UAVDetector
-from src.features import AppearanceFeatureExtractor
-from src.memory import AppearanceMemoryBank, TrackMemory
-from src.tracker import UAVTracker
-from src.visualizer import TrackingVisualizer
-from src.pipeline import UAVTrackingPipeline
+"""
+Gói hạt nhân UAV Human Tracking (Kiến trúc MVC 3 tầng: models / controllers / views).
+Sử dụng PEP 562 lazy `__getattr__` để không nạp cưỡng bức PyTorch / Ultralytics / PyAV
+khi người dùng chỉ import các module nhẹ (config, geometry, c2, http).
+"""
 
-__all__ = [
-    "UAVDetector",
-    "AppearanceFeatureExtractor",
-    "TrackMemory",
-    "AppearanceMemoryBank",
-    "UAVTracker",
-    "TrackingVisualizer",
-    "TrackingMetrics",
-    "UAVTrackingPipeline",
-    "TRACKER_REGISTRY",
-    "DEFAULT_MODEL",
-    "MODELS_DIR"
-]
+from importlib import import_module
+from typing import Any
+
+_LAZY_EXPORTS = {
+    "TRACKER_REGISTRY": ("src.config", "TRACKER_REGISTRY"),
+    "DEFAULT_MODEL": ("src.config", "DEFAULT_MODEL"),
+    "MODELS_DIR": ("src.config", "MODELS_DIR"),
+    "TrackingMetrics": ("src.metrics", "TrackingMetrics"),
+    "UAVDetector": ("src.detector", "UAVDetector"),
+    "AppearanceFeatureExtractor": ("src.features", "AppearanceFeatureExtractor"),
+    "TrackMemory": ("src.memory", "TrackMemory"),
+    "AppearanceMemoryBank": ("src.memory", "AppearanceMemoryBank"),
+    "UAVTracker": ("src.tracker", "UAVTracker"),
+    "TrackingVisualizer": ("src.visualizer", "TrackingVisualizer"),
+    "UAVTrackingPipeline": ("src.pipeline", "UAVTrackingPipeline"),
+    "WorkflowConfig": ("src.controllers.tracking_workflow", "WorkflowConfig"),
+    "TrackingStepResult": ("src.controllers.tracking_workflow", "TrackingStepResult"),
+    "TrackingWorkflow": ("src.controllers.tracking_workflow", "TrackingWorkflow"),
+    "GCSSessionController": ("src.controllers.session_controller", "GCSSessionController"),
+}
+
+__all__ = list(_LAZY_EXPORTS.keys())
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module 'src' has no attribute {name!r}")
+    mod_name, attr_name = target
+    val = getattr(import_module(mod_name), attr_name)
+    globals()[name] = val
+    return val

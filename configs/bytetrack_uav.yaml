@@ -1,0 +1,10 @@
+# Cấu hình ByteTrack tùy chỉnh cho UAV Human Tracking (đồng bộ DEFAULT_CONF=0.20)
+# Giảm rơi track khi đối tượng bị che khuất một phần hoặc góc nhìn thay đổi đột ngột.
+
+tracker_type: bytetrack
+track_high_thresh: 0.20   # Đồng bộ với DEFAULT_CONF=0.20 để không bỏ rơi phát hiện 0.20-0.25
+track_low_thresh: 0.10    # Tầng ghép lần 2 cho bbox tin cậy thấp khi che khuất
+new_track_thresh: 0.22    # Ngưỡng khởi tạo track mới mượt hơn cho cảnh thực địa / phòng lab
+track_buffer: 45          # Giữ đệm Kalman 45 frame (~1.5s @ 30 FPS) trước khi chuyển sang Memory Bank 10s/30s
+match_thresh: 0.80        # Ngưỡng ghép IoU chuẩn ByteTrack
+fuse_score: True          # Kết hợp độ tin cậy vào ma trận chi phí ghép

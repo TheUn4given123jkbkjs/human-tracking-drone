@@ -1,7 +1,7 @@
 """
 Đóng gói bản bàn giao Portable ZIP cho UAV GCS Dashboard (Windows).
-Gom toàn bộ mã nguồn sạch (src/, web/, launch_dashboard.py, track_drone.py, run.cmd, requirements.txt),
-trọng số yolo26n_merged/weights/best.pt và (tùy chọn) thư mục G3_LiveView gốc ngoài repo,
+Gom toàn bộ mã nguồn sạch (src/, web/, configs/, launch_dashboard.py, track_drone.py, run.cmd, requirements.txt),
+bộ trọng số YOLO26 Native NMS-Free (yolo26n_seg_uav, yolo26n_seg, yolo26n_merged) + OSNet Re-ID và G3_LiveView,
 sau đó kiểm định toàn vẹn bằng ZipFile.testzip().
 """
 
@@ -19,9 +19,15 @@ INCLUDE_FILES = [
     "launch_dashboard.py",
     "track_drone.py",
     "scripts/open_g3.cmd",
+    "models/yolo26n_seg_uav_v2/weights/best.pt",
+    "models/yolo26n_seg_uav/weights/best.pt",
+    "models/yolo26n_seg/weights/best.pt",
     "models/yolo26n_merged/weights/best.pt",
+    "models/reid/osnet_ain_x1_0_msmt17.pth",
+    "models/reid/osnet_x0_25_msmt17.pth",
 ]
 INCLUDE_DIRS = [
+    "configs",
     "src",
     "web",
 ]

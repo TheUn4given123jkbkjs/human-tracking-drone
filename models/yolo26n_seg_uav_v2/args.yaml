@@ -1,0 +1,250 @@
+task: segment
+mode: train
+model: /content/drive/MyDrive/human_tracking_drone/models/yolo26n_seg_uav_v2/weights/last.pt
+data: /content/dataset_seg_v2/dataset_v2.yaml
+epochs: 80
+time: null
+patience: 100
+batch: 48
+imgsz: 640
+save: true
+save_period: 5
+cache: disk
+device: "0"
+workers: 8
+project: /content/drive/MyDrive/human_tracking_drone/models
+name: yolo26n_seg_uav_v2
+exist_ok: true
+pretrained: true
+cls_remap: true
+optimizer: MuSGD
+verbose: true
+seed: 0
+deterministic: false
+single_cls: false
+rect: false
+cos_lr: true
+close_mosaic: 10
+resume: /content/drive/MyDrive/human_tracking_drone/models/yolo26n_seg_uav_v2/weights/last.pt
+amp: true
+fraction: 1.0
+profile: false
+freeze: null
+multi_scale: 0.0
+compile: false
+channels_last: null
+overlap_mask: false
+mask_ratio: 4
+dropout: 0.0
+val: true
+split: val
+save_json: false
+conf: null
+iou: null
+max_det: 300
+quantize: null
+dnn: false
+plots: true
+nms: null
+tile: false
+tile_overlap: 0.2
+source: null
+vid_stride: 1
+stream_buffer: false
+visualize: false
+augment: false
+agnostic_nms: false
+classes: null
+retina_masks: true
+embed: null
+show: false
+save_frames: false
+save_txt: false
+save_conf: false
+save_crop: false
+show_labels: true
+show_conf: true
+show_boxes: true
+line_width: null
+format: torchscript
+optimize: false
+dynamic: false
+simplify: true
+opset: null
+workspace: null
+lr0: 0.01
+lrf: 0.01
+momentum: 0.937
+weight_decay: 0.0005
+warmup_epochs: 3.0
+warmup_momentum: 0.8
+warmup_bias_lr: 0.0
+distill_model: null
+dis: 6.0
+box: 7.5
+cls: 0.5
+cls_pw: 0.0
+dfl: 1.5
+pose: 12.0
+kobj: 1.0
+rle: 1.0
+angle: 1.0
+dlog: 1.0
+dgrad: 0.5
+dlam: 1.0
+nbs: 64
+hsv_h: 0.015
+hsv_s: 0.7
+hsv_v: 0.4
+degrees: 10.0
+translate: 0.1
+scale: 0.5
+shear: 0.0
+perspective: 0.0
+flipud: 0.0
+fliplr: 0.5
+bgr: 0.0
+mosaic: 1.0
+mixup: 0.0
+cutmix: 0.0
+copy_paste: 0.0
+copy_paste_mode: flip
+auto_augment: randaugment
+erasing: 0.4
+cfg: null
+tracker: ultralytics-tracker.yaml
+augmentations:
+- __version__: "2.0.8"
+  transform:
+    __class_fullname__: MotionBlur
+    p: 0.18
+    allow_shifted: false
+    angle_range:
+    - 0.0
+    - 360.0
+    blur_limit:
+    - 3
+    - 7
+    direction_range:
+    - -1.0
+    - 1.0
+- __version__: "2.0.8"
+  transform:
+    __class_fullname__: Defocus
+    p: 0.08
+    alias_blur:
+    - 0.1
+    - 0.3
+    radius:
+    - 1
+    - 3
+- __version__: "2.0.8"
+  transform:
+    __class_fullname__: ImageCompression
+    p: 0.25
+    compression_type: jpeg
+    quality_range:
+    - 38
+    - 82
+- __version__: "2.0.8"
+  transform:
+    __class_fullname__: Downscale
+    p: 0.12
+    interpolation_pair:
+      downscale: 3
+      upscale: 1
+    scale_range:
+    - 0.5
+    - 0.85
+- __version__: "2.0.8"
+  transform:
+    __class_fullname__: __main__.FPVMacroblockChroma420
+    p: 0.12
+    max_strips: 3
+    quant_step_range:
+    - 10
+    - 24
+- __version__: "2.0.8"
+  transform:
+    __class_fullname__: OneOf
+    p: 0.25
+    transforms:
+    - __class_fullname__: ShotNoise
+      p: 0.6
+      scale_range:
+      - 0.08
+      - 0.45
+    - __class_fullname__: GaussNoise
+      p: 0.4
+      mean_range:
+      - 0.0
+      - 0.0
+      noise_scale_factor: 1.0
+      per_channel: true
+      std_range:
+      - 0.015
+      - 0.055
+- __version__: "2.0.8"
+  transform:
+    __class_fullname__: RandomBrightnessContrast
+    p: 0.25
+    brightness_by_max: true
+    brightness_limit:
+    - -0.32
+    - 0.12
+    contrast_limit:
+    - -0.25
+    - 0.18
+    ensure_safe_range: false
+- __version__: "2.0.8"
+  transform:
+    __class_fullname__: RandomGamma
+    p: 0.15
+    gamma_limit:
+    - 75.0
+    - 145.0
+- __version__: "2.0.8"
+  transform:
+    __class_fullname__: OneOf
+    p: 0.16
+    transforms:
+    - __class_fullname__: RandomFog
+      p: 0.45
+      alpha_coef: 0.06
+      fog_coef_range:
+      - 0.12
+      - 0.42
+    - __class_fullname__: RandomRain
+      p: 0.25
+      blur_value: 3
+      brightness_coefficient: 0.82
+      drop_color:
+      - 200
+      - 200
+      - 200
+      drop_length: 12
+      drop_width: 1
+      rain_type: drizzle
+      slant_range:
+      - -12.0
+      - 12.0
+    - __class_fullname__: RandomSunFlare
+      p: 0.3
+      angle_range:
+      - 0.0
+      - 1.0
+      flare_roi:
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.45
+      method: overlay
+      num_flare_circles_range:
+      - 3
+      - 7
+      src_color:
+      - 255
+      - 255
+      - 255
+      src_radius: 120
+save_dir: /content/drive/MyDrive/human_tracking_drone/models/yolo26n_seg_uav_v2
