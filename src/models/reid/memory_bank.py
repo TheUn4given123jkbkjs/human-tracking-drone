@@ -27,16 +27,18 @@ from src.config import (
 from src.models.reid.batch_prep import prepare_and_extract_batch, select_active_winners
 from src.models.reid.crop_quality import find_interacting_detections
 from src.models.reid.features import AppearanceFeatureExtractor
+from src.models.reid.identity_consolidator import OnlineIdentityConsolidator
 from src.models.reid.lock_and_dedup import (
-    deduplicate_lost_clones, lock_anchor_similarity, maybe_append_clean_lock_anchor,
+    lock_anchor_similarity, maybe_append_clean_lock_anchor,
     refresh_lock_anchors_from_track, run_target_lock_swap_guard, update_coexistence_graph,
 )
 from src.models.reid.matcher import (
     compute_ambiguity_margin, find_dormant_short_gap_match, match_immediate_reid,
 )
+from src.models.reid.memory_attention import DEFAULT_ATTENTION_MODE, VALID_ATTENTION_MODES
 from src.models.reid.pool_lifecycle import (
     confirm_tentative_reid, promote_provisional_to_canonical,
-    rotate_and_expire_pools, spawn_unmatched_tracks,
+    rotate_and_expire_pools, spawn_unmatched_tracks, try_shadow_bridge_recovery,
 )
 from src.models.reid.prototype_gallery import TrackMemory
 
@@ -46,6 +48,7 @@ class AppearanceMemoryBank:
 
     _compute_ambiguity_margin = staticmethod(compute_ambiguity_margin)
     _find_interacting_detections = staticmethod(find_interacting_detections)
+    DEFAULT_SHADOW_WINDOW_SEC: float = 2.0
 
     def __init__(
         self,
@@ -76,12 +79,13 @@ class AppearanceMemoryBank:
         tentative_min_clean: int = DEFAULT_TENTATIVE_MIN_CLEAN,
         tentative_max_frames: int = DEFAULT_TENTATIVE_MAX_FRAMES,
         ambiguity_margin: float = DEFAULT_AMBIGUITY_MARGIN,
+        shadow_window_sec: float = DEFAULT_SHADOW_WINDOW_SEC,
+        attention_mode: str = DEFAULT_ATTENTION_MODE,
     ):
         self.extractor = feature_extractor or AppearanceFeatureExtractor(
             backend=reid_backend, reid_arch=reid_arch, naive_rgb_black_mask=naive_rgb_black_mask
         )
         is_deep = bool(self.extractor.uses_deep_embedding)
-
         self.similarity_thresh = float(
             similarity_thresh if similarity_thresh is not None else (DEFAULT_DEEP_SIM_THRESH if is_deep else DEFAULT_SIM_THRESH)
         )
@@ -91,35 +95,28 @@ class AppearanceMemoryBank:
         self.max_lost_frames = int(max_lost_frames)
         self.max_lost_sec = None if max_lost_sec is None else max(0.0, float(max_lost_sec))
         self.locked_lost_sec = None if locked_lost_sec is None else max(0.0, float(locked_lost_sec))
-        self.max_spatial_distance = float(max_spatial_distance)
-        self.max_history = max(1, int(max_history))
-        self.mode = mode.lower()
-        self.adaptive_extraction = adaptive_extraction
+        self.max_spatial_distance, self.max_history = float(max_spatial_distance), max(1, int(max_history))
+        self.mode, self.adaptive_extraction, self.assumed_fps = mode.lower(), adaptive_extraction, max(1.0, float(assumed_fps))
         self.feature_update_interval = max(
             1,
             int(feature_update_interval if feature_update_interval is not None else (DEFAULT_REID_UPDATE_INTERVAL if is_deep else DEFAULT_FEATURE_UPDATE_INTERVAL)),
         )
-        self.assumed_fps = max(1.0, float(assumed_fps))
         self.proto_dup_thresh = float(
             proto_dup_thresh if proto_dup_thresh is not None else (DEFAULT_DEEP_PROTO_DUP_THRESH if is_deep else DEFAULT_PROTO_DUP_THRESH)
         )
         self.proto_min_thresh = float(
             proto_min_thresh if proto_min_thresh is not None else (DEFAULT_DEEP_PROTO_MIN_THRESH if is_deep else DEFAULT_PROTO_MIN_THRESH)
         )
-        self.proto_clean_conf = max(0.35, float(proto_clean_conf))
-        self.proto_inter_margin = float(proto_inter_margin)
+        self.proto_clean_conf, self.proto_inter_margin = max(0.35, float(proto_clean_conf)), float(proto_inter_margin)
         self.proto_consist_sim = float(
             proto_consist_sim if proto_consist_sim is not None else (DEFAULT_DEEP_PROTO_CONSIST_SIM if is_deep else DEFAULT_PROTO_CONSIST_SIM)
         )
-
-        self.border_margin_px = max(2, int(border_margin_px))
-        self.min_quality_score = float(min_quality_score)
-        self.dormant_grace_sec = max(0.0, float(dormant_grace_sec))
-        self.border_exit_no_prox_sec = max(0.0, float(border_exit_no_prox_sec))
+        self.border_margin_px, self.min_quality_score = max(2, int(border_margin_px)), float(min_quality_score)
+        self.dormant_grace_sec, self.border_exit_no_prox_sec = max(0.0, float(dormant_grace_sec)), max(0.0, float(border_exit_no_prox_sec))
         self.tentative_min_clean = max(1, int(tentative_min_clean))
         self.tentative_max_frames = max(self.tentative_min_clean, int(tentative_max_frames))
-        self.ambiguity_margin = max(0.0, float(ambiguity_margin))
-
+        self.ambiguity_margin, self.shadow_window_sec = max(0.0, float(ambiguity_margin)), max(0.0, float(shadow_window_sec))
+        self.attention_mode = attention_mode if attention_mode in VALID_ATTENTION_MODES else DEFAULT_ATTENTION_MODE
         self._lock = threading.RLock()
         self._init_mutable_state()
 
@@ -132,6 +129,8 @@ class AppearanceMemoryBank:
         self.lost_tracks: Dict[int, TrackMemory] = {}
         self._lost_pool_dirty: bool = False
         self._last_lost_keys: Tuple[int, ...] = ()
+        self.consolidator = OnlineIdentityConsolidator()
+        self._last_frame_diag: float = 1469.0
 
         self.locked_target_id: Optional[int] = None
         self._lock_anchor_protos: List[np.ndarray] = []
@@ -143,16 +142,11 @@ class AppearanceMemoryBank:
         self.last_frame_events: List[Dict[str, Any]] = []
         self.last_promoted_ids: List[Tuple[int, int]] = []
         self.last_reid_ms: float = 0.0
-        self.total_reacquired_count = 0
-        self.total_extractions_performed = 0
-        self.total_extractions_skipped = 0
-        self.total_remap_changes = 0
-        self.total_ema_locked_frames = 0
-        self.ema_locked_this_frame = 0
-        self.total_border_clip_skips = 0
-        self.total_dormant_recoveries = 0
-        self.total_ambiguous_skips = 0
-        self.total_clone_merges = 0
+        self.total_reacquired_count = self.total_extractions_performed = self.total_extractions_skipped = 0
+        self.total_remap_changes = self.total_ema_locked_frames = self.ema_locked_this_frame = 0
+        self.total_border_clip_skips = self.total_dormant_recoveries = self.total_shadow_bridges = 0
+        self.total_ambiguous_skips = self.total_clone_merges = 0
+        self.total_lost_pruned = self.total_lost_cap_evicts = 0
 
     def _max_other_active_sim(self, self_cid: int, feat: np.ndarray, slicing_mode: Optional[str] = None) -> float:
         if feat is None or feat.size == 0 or len(self.active_tracks) <= 1:
@@ -211,7 +205,7 @@ class AppearanceMemoryBank:
             self._lock_post_overlap_watch = 0
 
     def _deduplicate_lost_pool(self, frame_idx: int, frame_events: List[Dict[str, Any]]) -> int:
-        merged = deduplicate_lost_clones(self, frame_idx, frame_events)
+        merged = self.consolidator.consolidate_lost_pool(self, frame_idx, frame_events, frame_diag=self._last_frame_diag)
         self._lost_pool_dirty = False
         self._last_lost_keys = tuple(self.lost_tracks.keys())
         return merged
@@ -265,7 +259,10 @@ class AppearanceMemoryBank:
                 feat_gallery, c["bbox"], frame_idx, allow_feature_update=c["is_clean"],
                 slicing_mode=c["extract_mode"], other_active_max_sim=other_sim,
                 inter_margin=self.proto_inter_margin, quality_score=c["q_score"],
-                is_border_clipped=c["is_border_clipped"],
+                is_border_clipped=c["is_border_clipped"], conf=c["conf"],
+                ema_scale=c.get("ema_scale", 1.0), head_anchor=c.get("head_anchor"),
+                part_vectors=None if c["from_unmasked_cache"] else c.get("part_vecs"),
+                part_vis=None if c["from_unmasked_cache"] else c.get("part_vis"),
             )
             if p_ev is not None:
                 frame_events.append(p_ev)
@@ -274,7 +271,7 @@ class AppearanceMemoryBank:
             current_ids.add(cid)
             if cid == self.locked_target_id:
                 maybe_append_clean_lock_anchor(
-                    self._lock_anchor_protos, self._lock_post_overlap_watch, c["is_clean"], c["q_score"], feat_gallery
+                    self._lock_anchor_protos, self._lock_post_overlap_watch, bool(c["is_clean"] and not c["is_interacting"]), c["q_score"], feat_gallery
                 )
             c["canonical_id"] = c["track_id"] = cid
             results[i] = c
@@ -292,28 +289,31 @@ class AppearanceMemoryBank:
         frame_events: List[Dict[str, Any]],
         tentative_ready: List[Tuple[int, int]],
     ) -> int:
-        if not track.tentative_reid_active:
-            return cid
         has_clean_proto = any(p.quality_score >= 0.35 for p in track.prototypes) or bool(track.tentative_clean_feats)
-        if track.is_locked or (not self.lost_tracks and not self.dormant_tracks):
+        if not track.tentative_reid_active:
+            if cid < 0 and (has_clean_proto or track.hits >= 15):
+                return promote_provisional_to_canonical(self, cid, frame_idx, cand["raw_id"], frame_events, None, current_ids)
+            return cid
+        has_waiting = bool(self.lost_tracks) or any(d > 0 for d in self.dormant_tracks)
+        if track.is_locked or not has_waiting:
             track.tentative_reid_active = False
             track.tentative_clean_feats.clear()
-            if cid < 0 and has_clean_proto:
+            if cid < 0 and (has_clean_proto or track.hits >= 15):
                 return promote_provisional_to_canonical(self, cid, frame_idx, cand["raw_id"], frame_events, None, current_ids)
             return cid
 
         track.tentative_age_frames += 1
         if cand["is_clean"] and feat_gallery is not None and feat_gallery.size > 0:
             track.tentative_clean_feats.append((feat_gallery.copy(), cand["q_score"]))
-        if len(track.tentative_clean_feats) >= self.tentative_min_clean and (
-            self.lost_tracks or any(d > 0 for d in self.dormant_tracks)
-        ):
-            tentative_ready.append((det_idx, cid))
-        elif track.tentative_age_frames >= max(36, self.tentative_max_frames * 4):
+            has_clean_proto = True
+        if track.tentative_age_frames >= max(36, self.tentative_max_frames * 4):
             track.tentative_reid_active = False
             track.tentative_clean_feats.clear()
-            if cid < 0 and has_clean_proto:
+            if cid < 0 and (has_clean_proto or track.hits >= 15):
                 return promote_provisional_to_canonical(self, cid, frame_idx, cand["raw_id"], frame_events, None, current_ids)
+            return cid
+        if len(track.tentative_clean_feats) >= self.tentative_min_clean and has_waiting:
+            tentative_ready.append((det_idx, cid))
         return cid
 
     def _step_recover_dormant(
@@ -331,7 +331,7 @@ class AppearanceMemoryBank:
         remaining: List[int] = []
         for idx_pos in reid_indices:
             cand = cands[idx_pos]
-            matched_did = find_dormant_short_gap_match(self, frame, cand, current_ids)
+            matched_did = find_dormant_short_gap_match(self, frame, cand, current_ids, head_anchor=cand.get("head_anchor"))
             if matched_did is None:
                 remaining.append(idx_pos)
                 continue
@@ -346,7 +346,10 @@ class AppearanceMemoryBank:
                 f_upd, cand["bbox"], frame_idx, allow_feature_update=cand["is_clean"],
                 slicing_mode=dtr.slicing_mode, other_active_max_sim=other_sim,
                 inter_margin=self.proto_inter_margin, quality_score=cand["q_score"],
-                is_border_clipped=cand["is_border_clipped"],
+                is_border_clipped=cand["is_border_clipped"], conf=cand["conf"],
+                ema_scale=cand.get("ema_scale", 1.0), head_anchor=cand.get("head_anchor"),
+                part_vectors=None if cand["from_unmasked_cache"] else cand.get("part_vecs"),
+                part_vis=None if cand["from_unmasked_cache"] else cand.get("part_vis"),
             )
             if p_ev is not None:
                 frame_events.append(p_ev)
@@ -383,6 +386,7 @@ class AppearanceMemoryBank:
         step_dt = float(dt) if (dt is not None and dt > 0.0) else (1.0 / self.assumed_fps)
         h_img, w_img = frame.shape[:2]
         frame_diag = float(math.hypot(w_img, h_img))
+        self._last_frame_diag = frame_diag
         max_extrap = max(15, int(round(1.5 / max(step_dt, 1e-3))))
         results: List[Optional[Dict[str, Any]]] = [None] * len(raw_detections)
         current_ids: Set[int] = set()
@@ -396,6 +400,9 @@ class AppearanceMemoryBank:
 
         reid_indices, tentative_ready = self._step_update_active_tracks(frame_idx, cands, results, current_ids, frame_events)
         run_target_lock_swap_guard(self, frame, frame_idx, results, interacting, current_ids, frame_events)
+        reid_indices = try_shadow_bridge_recovery(
+            self, frame, frame_idx, reid_indices, cands, results, current_ids, frame_events, frame_diag
+        )
         reid_indices = self._step_recover_dormant(frame, frame_idx, reid_indices, cands, results, current_ids, frame_events)
 
         if len(self.lost_tracks) >= 2 and (self._lost_pool_dirty or tuple(self.lost_tracks.keys()) != self._last_lost_keys):
@@ -409,7 +416,16 @@ class AppearanceMemoryBank:
         )
         spawn_unmatched_tracks(self, frame_idx, reid_indices, defer_set, cands, results, current_ids, frame_events)
         update_coexistence_graph(self.active_tracks, current_ids)
+        pos_ids = [cid for cid in current_ids if cid > 0]
+        for cid in pos_ids:
+            self.consolidator.register_id(cid)
+        self.consolidator.record_coexistence(pos_ids)
         rotate_and_expire_pools(self, frame_idx, step_dt, w_img, h_img, current_ids, frame_events)
+        pruned, evicted = self.consolidator.prune_and_cap_lost_pool(self, frame_idx, frame_events, frame_diag=frame_diag)
+        self.total_lost_pruned += pruned
+        self.total_lost_cap_evicts += evicted
+        if evicted > 0:
+            self._last_lost_keys = tuple(self.lost_tracks.keys())
 
         self.last_reid_ms = (time.perf_counter() - t0) * 1000.0
         self.last_frame_events = frame_events
@@ -424,6 +440,11 @@ class AppearanceMemoryBank:
                         break
                     snap[str(tid)] = tr.get_prototype_summary(status_lbl)
             return snap
+
+    @property
+    def consolidated_unique_people(self) -> int:
+        n = self.consolidator.consolidated_unique_people
+        return n if n > 0 else max(0, self.next_canonical_id - 1 - self.total_clone_merges)
 
     def reset(self) -> None:
         with self._lock:
@@ -440,18 +461,23 @@ class AppearanceMemoryBank:
             )
             return {
                 "reid_backend": self.extractor.backend_info,
+                "attention_mode": self.attention_mode,
                 "total_reacquired": self.total_reacquired_count,
                 "total_remap_changes": self.total_remap_changes,
                 "total_dormant_recoveries": self.total_dormant_recoveries,
+                "total_shadow_bridges": self.total_shadow_bridges,
                 "total_border_clip_skips": self.total_border_clip_skips,
                 "total_ambiguous_skips": self.total_ambiguous_skips,
                 "total_clone_merges": self.total_clone_merges,
+                "total_lost_pruned": self.total_lost_pruned,
+                "total_lost_cap_evicts": self.total_lost_cap_evicts,
                 "total_lock_swap_recoveries": self.total_lock_swap_recoveries,
                 "active_tracks_count": sum(1 for k in self.active_tracks if k > 0),
                 "dormant_tracks_count": len(self.dormant_tracks),
                 "lost_tracks_count": len(self.lost_tracks),
                 "total_prototypes": total_protos,
                 "unique_canonical_ids": max(0, self.next_canonical_id - 1),
+                "consolidated_unique_people": self.consolidated_unique_people,
                 "extractions_performed": self.total_extractions_performed,
                 "extractions_skipped": self.total_extractions_skipped,
                 "extractions_skipped_percent": skip_pct,

@@ -207,6 +207,7 @@ class BBoxTelemetryStore:
                 "active": int(lm.get("mem_active", 0)),
                 "dormant": int(lm.get("mem_dormant", 0)),
                 "lost": int(lm.get("mem_lost", 0)),
+                "consolidated_people": int(lm.get("consolidated_people", 0)),
                 "proto_total": int(lm.get("proto_total", 0)),
                 "ema_locked": int(lm.get("ema_locked_this", 0)),
                 "reid_total": int(lm.get("reid_total", 0)),
@@ -425,6 +426,7 @@ class BBoxTelemetryStore:
             "prototype_bank": proto_bank, "record_path": st.get("record_path"),
             "videos_dir": str(PROJECT_ROOT / DEFAULT_OUTPUT_DIR), "telemetry_dir": str(PROJECT_ROOT / DEFAULT_TELEMETRY_DIR),
             "last_export": last_exp, "total_tracked_ids": total_tracked_ids,
+            "consolidated_unique_people": int(layers_latest.get("l4_memory", {}).get("consolidated_people") or total_tracked_ids),
         }
         with self._lock:
             if self._total_frames == total_f:

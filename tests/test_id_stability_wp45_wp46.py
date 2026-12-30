@@ -266,13 +266,22 @@ def test_wp46_botsort_shared_gmc_and_osnet_encoder_hooks():
         pred = det.model.predictor
         bt = pred.trackers[0]
         assert bt.gmc.method == "shared_gme"
-        assert bt.args.with_reid is True and bt.encoder is trk._botsort_encoder
+        # WP74: Mặc định Single-Pass Re-ID (with_reid=False, appearance_thresh=0.75) nhưng giữ sẵn hook encoder
+        assert bt.args.with_reid is False and bt.encoder is trk._botsort_encoder
+        assert abs(float(bt.args.appearance_thresh) - 0.75) < 1e-6
 
         nms_cnt["n"] = 0
         for fi in range(2, 6):
             gme.estimate(fr)
             trk.track(fr, frame_idx=fi, dt=0.033, gmc_matrix=gme.last_affine_full)
         assert nms_cnt["n"] == 0, f"BoT-SORT + YOLO26 phải giữ 0 NMS sau warmup, got {nms_cnt['n']}"
+
+        # Kiểm chứng nhánh opt-in botsort_with_reid=True vẫn hoạt động đầy đủ
+        trk_opt = UAVTracker(det, tracker_type="botsort", use_memory=True, reid_backend="hybrid", botsort_with_reid=True)
+        trk_opt.reset()
+        trk_opt.track(fr, frame_idx=1, dt=0.033, gmc_matrix=gme.last_affine_full)
+        bt_opt = det.model.predictor.trackers[0]
+        assert bt_opt.args.with_reid is True and bt_opt.encoder is trk_opt._botsort_encoder
     finally:
         torchvision.ops.nms = orig_nms
 

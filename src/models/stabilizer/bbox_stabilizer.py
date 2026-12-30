@@ -300,7 +300,8 @@ class BBoxStabilizer:
             base_dist = max(self.spike_center_px, self.spike_center_rel * prev_L)
             if frame_shape is not None and min(frame_shape) > 0:
                 base_dist = min(base_dist, max(self.spike_center_px, self.spike_frame_rel * min(frame_shape)))
-            max_dist = base_dist * min(self.spike_gap_cap, 1.0 + 0.12 * (frame_gap - 1))
+            eff_gap = min(6.0, max(float(frame_gap), step_dt * self.fps))
+            max_dist = base_dist * max(min(6.0, step_dt * self.fps), min(self.spike_gap_cap, 1.0 + 0.12 * (eff_gap - 1.0)))
             size_rel = abs(cur_L - prev_L) / max(prev_L, 1.0)
 
             reasons = []
@@ -325,12 +326,12 @@ class BBoxStabilizer:
                 if math.hypot(cam_dx, cam_dy) > 1.5:
                     st.cx_f.shift(cam_dx); st.cy_f.shift(cam_dy)
 
-            eff_dt = max(step_dt, st.hold_elapsed_sec + step_dt) if st.hold_elapsed_sec > 0.0 else (step_dt * frame_gap)
+            eff_dt = max(1e-3, st.hold_elapsed_sec + step_dt, float(frame_gap) / self.fps)
             scx, scy = st.cx_f.filter(in_cx, eff_dt), st.cy_f.filter(in_cy, eff_dt)
             sw, sh = max(4.0, st.w_f.filter(in_w, eff_dt)), max(4.0, st.h_f.filter(in_h, eff_dt))
             smooth_bbox = cxcywh_to_xyxy(scx, scy, sw, sh, frame_shape)
 
-            st.vel_cx, st.vel_cy = (scx - pred_cx) / frame_gap, (scy - pred_cy) / frame_gap
+            st.vel_cx, st.vel_cy = (scx - pred_cx) / eff_dt, (scy - pred_cy) / eff_dt
             st.last_bbox, st.last_conf, st.last_seen_frame = smooth_bbox, conf, frame_idx
             st.hold_streak, st.hold_elapsed_sec, st.hold_pan_cum_px, st.occluded_hold = 0, 0.0, 0.0, False
             if tid not in contained_ids:
@@ -405,7 +406,7 @@ class BBoxStabilizer:
         prev_cx, prev_cy, prev_w, prev_h = xyxy_to_cxcywh(st.last_bbox)
         if st.hold_streak <= self.hold_drift_frames:
             decay = (self.hold_velocity_decay ** st.hold_streak) * (0.5 if is_keyframe else 0.7)
-            drift_x, drift_y = st.vel_cx * decay, st.vel_cy * decay
+            drift_x, drift_y = st.vel_cx * step_dt * decay, st.vel_cy * step_dt * decay
         else:
             st.vel_cx = st.vel_cy = drift_x = drift_y = 0.0
 

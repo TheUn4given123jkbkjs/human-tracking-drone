@@ -78,9 +78,9 @@ class GlobalMotionEstimator:
         fw: int,
         fh: int,
         fg_boxes: Optional[List[Tuple[float, float, float, float]]],
-    ) -> Optional[np.ndarray]:
+    ) -> Tuple[Optional[np.ndarray], bool]:
         if not fg_boxes:
-            return None
+            return None, False
         mask = np.full((self.work_h, self.work_w), 255, dtype=np.uint8)
         sx = self.work_w / float(fw)
         sy = self.work_h / float(fh)
@@ -94,9 +94,10 @@ class GlobalMotionEstimator:
             iy2 = min(self.work_h, int(math.ceil((y2 + my) * sy)))
             if ix2 > ix1 and iy2 > iy1:
                 mask[iy1:iy2, ix1:ix2] = 0
-        if int(np.count_nonzero(mask)) < int(0.15 * self.work_w * self.work_h):
-            return None
-        return mask
+        bg_ratio = float(np.count_nonzero(mask)) / float(max(1, self.work_w * self.work_h))
+        if bg_ratio < 0.05:
+            return None, True
+        return mask, False
 
     def _track_sparse_affine(
         self,
@@ -154,12 +155,16 @@ class GlobalMotionEstimator:
             return 0.0, 0.0, 1.0
 
         prev = self._prev_gray
-        bg_mask = self._build_bg_mask(fw, fh, fg_boxes)
+        bg_mask, skip_gmc = self._build_bg_mask(fw, fh, fg_boxes)
         self._prev_gray = cur
         self._prev_shape = (fh, fw)
+        if skip_gmc:
+            self.last_affine_full = np.eye(2, 3, dtype=np.float32)
+            return 0.0, 0.0, 0.0
 
         M, quality = self._track_sparse_affine(prev, cur, bg_mask)
         if M is None:
+            self.last_affine_full = np.eye(2, 3, dtype=np.float32)
             return 0.0, 0.0, quality
 
         cx_s, cy_s = self.work_w * 0.5, self.work_h * 0.5

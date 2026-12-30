@@ -171,8 +171,10 @@ Object.assign(GCS, {refresh, setMode, applySplit});
 
 GCS.focusMap({lat: 10.7769, lon: 106.7009}, 16);
 state.manual = true;
+GCS.loadConnectionPrefs();
 GCS.loadOptions();
 GCS.syncC2Inputs();
 language('vi');
+GCS.syncSourceInputs();
 GCS.locate();
 })();

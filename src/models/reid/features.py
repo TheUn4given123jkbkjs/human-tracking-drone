@@ -260,6 +260,66 @@ class AppearanceFeatureExtractor:
                     lab_masks.append(None)
         return dims, valid_indices, valid_crops, conv5_masks, lab_masks, has_conv5
 
+    def extract_batch_with_parts(
+        self,
+        frame: np.ndarray,
+        bboxes: Sequence[Tuple[int, int, int, int]],
+        mode_overrides: Optional[Sequence[Optional[str]]] = None,
+        masks: Optional[Sequence[Optional[np.ndarray]]] = None,
+        all_frame_bboxes: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+    ) -> Tuple[List[np.ndarray], List[Optional[np.ndarray]], List[Optional[np.ndarray]]]:
+        """Trích xuất đồng thời Global + 3 Part Tokens `(3, 512)` + Visibility `(3,)` trong 1 lượt GPU."""
+        n = len(bboxes)
+        if n == 0:
+            return [], [], []
+        if self.backend == "hsv_legacy":
+            global_vecs = [
+                self._extract_hsv_legacy_single(
+                    frame, bbox, mode_overrides[idx] if (mode_overrides and idx < len(mode_overrides)) else None
+                )
+                for idx, bbox in enumerate(bboxes)
+            ]
+            return global_vecs, [None] * n, [None] * n
+
+        dims, valid_indices, valid_crops, conv5_masks, lab_masks, has_conv5 = self._prepare_batch_inputs(
+            frame, bboxes, masks, all_frame_bboxes
+        )
+        results = [np.zeros(self.feature_dim, dtype=np.float32) for _ in range(n)]
+        part_vecs: List[Optional[np.ndarray]] = [None] * n
+        part_vis: List[Optional[np.ndarray]] = [None] * n
+        if not valid_crops:
+            return results, part_vecs, part_vis
+
+        if self.backend == "fg_color":
+            for orig_idx, crop, lm in zip(valid_indices, valid_crops, lab_masks):
+                results[orig_idx] = self._extract_fg_lab_color(crop, fg_mask=lm)
+            return results, part_vecs, part_vis
+
+        assert self._osnet is not None
+        deep_embs, deep_parts, deep_vis = self._osnet.extract_batch_with_parts(
+            valid_crops, masks=conv5_masks if has_conv5 else None
+        )
+        for orig_idx, p_emb, p_vis in zip(valid_indices, deep_parts, deep_vis):
+            part_vecs[orig_idx] = p_emb
+            part_vis[orig_idx] = p_vis
+        if self.backend == "osnet":
+            for orig_idx, emb in zip(valid_indices, deep_embs):
+                results[orig_idx] = emb
+            return results, part_vecs, part_vis
+
+        for orig_idx, crop, d_emb, lm in zip(valid_indices, valid_crops, deep_embs, lab_masks):
+            bw, bh = dims[orig_idx]
+            c_emb = self._extract_fg_lab_color(crop, fg_mask=lm)
+            w_d, w_c = (
+                (math.sqrt(0.55), math.sqrt(0.45))
+                if min(bw, bh) < self.tiny_box_px
+                else (math.sqrt(0.80), math.sqrt(0.20))
+            )
+            fused = np.concatenate([w_d * d_emb, w_c * c_emb]).astype(np.float32)
+            fn = float(np.linalg.norm(fused))
+            results[orig_idx] = (fused / fn) if fn > 1e-6 else fused
+        return results, part_vecs, part_vis
+
     def extract_batch(
         self,
         frame: np.ndarray,
@@ -269,44 +329,13 @@ class AppearanceFeatureExtractor:
         all_frame_bboxes: Optional[Sequence[Tuple[int, int, int, int]]] = None,
     ) -> List[np.ndarray]:
         """Trích xuất hàng loạt đặc trưng trong 1 lượt forward GPU cho tất cả bbox hợp lệ."""
-        n = len(bboxes)
-        if n == 0:
-            return []
-        if self.backend == "hsv_legacy":
-            return [
-                self._extract_hsv_legacy_single(
-                    frame, bbox, mode_overrides[idx] if (mode_overrides and idx < len(mode_overrides)) else None
-                )
-                for idx, bbox in enumerate(bboxes)
-            ]
-
-        dims, valid_indices, valid_crops, conv5_masks, lab_masks, has_conv5 = self._prepare_batch_inputs(
-            frame, bboxes, masks, all_frame_bboxes
-        )
-        results = [np.zeros(self.feature_dim, dtype=np.float32) for _ in range(n)]
-        if not valid_crops:
-            return results
-
-        if self.backend == "fg_color":
-            for orig_idx, crop, lm in zip(valid_indices, valid_crops, lab_masks):
-                results[orig_idx] = self._extract_fg_lab_color(crop, fg_mask=lm)
-            return results
-
-        assert self._osnet is not None
-        deep_embs = self._osnet.extract_batch(valid_crops, masks=conv5_masks if has_conv5 else None)
-        if self.backend == "osnet":
-            for orig_idx, emb in zip(valid_indices, deep_embs):
-                results[orig_idx] = emb
-            return results
-
-        for orig_idx, crop, d_emb, lm in zip(valid_indices, valid_crops, deep_embs, lab_masks):
-            bw, bh = dims[orig_idx]
-            c_emb = self._extract_fg_lab_color(crop, fg_mask=lm)
-            w_d, w_c = (math.sqrt(0.55), math.sqrt(0.45)) if min(bw, bh) < self.tiny_box_px else (math.sqrt(0.80), math.sqrt(0.20))
-            fused = np.concatenate([w_d * d_emb, w_c * c_emb]).astype(np.float32)
-            fn = float(np.linalg.norm(fused))
-            results[orig_idx] = (fused / fn) if fn > 1e-6 else fused
-        return results
+        return self.extract_batch_with_parts(
+            frame,
+            bboxes,
+            mode_overrides=mode_overrides,
+            masks=masks,
+            all_frame_bboxes=all_frame_bboxes,
+        )[0]
 
     def extract(
         self, frame: np.ndarray, bbox: Tuple[int, int, int, int], mode_override: Optional[str] = None

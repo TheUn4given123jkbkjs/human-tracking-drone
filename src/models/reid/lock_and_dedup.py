@@ -181,6 +181,7 @@ def _merge_clone_tracks(mb: Any, keep_id: int, drop_id: int) -> None:
         keep_tr.last_seen_frame = drop_tr.last_seen_frame
         keep_tr.last_bbox = drop_tr.last_bbox
         keep_tr.last_center = drop_tr.last_center
+        keep_tr.last_head_anchor = drop_tr.last_head_anchor
         keep_tr.last_box_size = drop_tr.last_box_size
         keep_tr.last_aspect_ratio = drop_tr.last_aspect_ratio
         keep_tr.exited_border = drop_tr.exited_border

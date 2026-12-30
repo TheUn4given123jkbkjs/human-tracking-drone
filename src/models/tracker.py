@@ -85,6 +85,7 @@ class UAVTracker:
         reid_backend: str = DEFAULT_REID_BACKEND,
         reid_arch: Optional[str] = None,
         naive_rgb_black_mask: bool = False,
+        botsort_with_reid: bool = False,
     ):
         self.detector = detector
         self.tracker_type = tracker_type.lower()
@@ -95,6 +96,7 @@ class UAVTracker:
         self.use_memory = use_memory
         self.reid_backend = reid_backend
         self.reid_arch = reid_arch
+        self.botsort_with_reid = bool(botsort_with_reid)
         self.frame_idx = 0
         self.baseline_id_map: Dict[int, int] = {}
         self.next_baseline_id: int = 1
@@ -142,8 +144,8 @@ class UAVTracker:
             tr.gmc = self._gmc_adapter
         if self._botsort_encoder is not None and hasattr(tr, "encoder") and hasattr(tr, "args"):
             tr.encoder = self._botsort_encoder
-            tr.args.with_reid = True
-            if frame is not None:
+            tr.args.with_reid = bool(self.botsort_with_reid)
+            if self.botsort_with_reid and frame is not None:
                 for pool_name in ("tracked_stracks", "lost_stracks"):
                     pool = getattr(tr, pool_name, None) or []
                     missing = [st for st in pool if getattr(st, "smooth_feat", None) is None]
@@ -160,8 +162,10 @@ class UAVTracker:
         xyxys: np.ndarray,
         orig_hw: Tuple[int, int],
     ) -> Tuple[List[Optional[np.ndarray]], List[Optional[float]]]:
-        """Cắt mặt nạ thân người trực tiếp theo từng ROI trên GPU trước khi chuyển sang CPU (giảm 5–15× PCIe)."""
+        """Đồng bộ GPU -> CPU đúng 1 lần duy nhất O(1) trên vùng bao union của các ROI, rồi cắt bằng NumPy view."""
         n = len(xyxys)
+        if n == 0:
+            return [], []
         masks_obj = getattr(res, "masks", None)
         if masks_obj is None or getattr(masks_obj, "data", None) is None or len(masks_obj.data) != n:
             return [None] * n, [None] * n
@@ -176,15 +180,30 @@ class UAVTracker:
         pad_x = (float(mw) - float(fw) * gain) * 0.5
         pad_y = (float(mh) - float(fh) * gain) * 0.5
 
-        roi_masks: List[Optional[np.ndarray]] = []
-        vis_ratios: List[Optional[float]] = []
-        for idx, box in enumerate(xyxys):
+        coords: List[Tuple[int, int, int, int]] = []
+        ux1, uy1, ux2, uy2 = mw, mh, 0, 0
+        for box in xyxys:
             mx1 = max(0, min(mw - 1, int(round(float(box[0]) * gain + pad_x))))
             my1 = max(0, min(mh - 1, int(round(float(box[1]) * gain + pad_y))))
             mx2 = max(mx1 + 1, min(mw, int(round(float(box[2]) * gain + pad_x))))
             my2 = max(my1 + 1, min(mh, int(round(float(box[3]) * gain + pad_y))))
-            patch_src = m_data[idx, my1:my2, mx1:mx2]
-            patch = patch_src.detach().cpu().numpy() if isinstance(patch_src, torch.Tensor) else np.asarray(patch_src)
+            coords.append((mx1, my1, mx2, my2))
+            if mx1 < ux1:
+                ux1 = mx1
+            if my1 < uy1:
+                uy1 = my1
+            if mx2 > ux2:
+                ux2 = mx2
+            if my2 > uy2:
+                uy2 = my2
+
+        m_union = m_data[:, uy1:uy2, ux1:ux2]
+        m_np = m_union.detach().cpu().numpy() if isinstance(m_union, torch.Tensor) else np.asarray(m_union)
+
+        roi_masks: List[Optional[np.ndarray]] = []
+        vis_ratios: List[Optional[float]] = []
+        for idx, (mx1, my1, mx2, my2) in enumerate(coords):
+            patch = m_np[idx, my1 - uy1 : my2 - uy1, mx1 - ux1 : mx2 - ux1]
             if patch.size >= 4:
                 scale = (1.0 / 255.0) if float(patch.max()) > 1.5 else 1.0
                 roi_masks.append(patch)

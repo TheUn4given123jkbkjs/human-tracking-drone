@@ -66,7 +66,7 @@ def discover_udp_drones(
         while time.monotonic() < deadline:
             try:
                 data, addr = sock.recvfrom(4096)
-            except socket.timeout:
+            except (socket.timeout, ConnectionResetError):
                 continue
             except OSError:
                 break

@@ -147,6 +147,7 @@ function renderUdpDevices(box, udpList) {
       $('c2Host').value = dev.host;
       $('c2Port').value = String(dev.port);
       if (GCS.syncRtspHostFromDrone) GCS.syncRtspHostFromDrone(dev.host);
+      if (GCS.saveConnectionPrefs) GCS.saveConnectionPrefs();
       syncC2Inputs(false);
       connectDrone();
     };
@@ -244,6 +245,7 @@ async function joinWifiSsid(ssid, password = null, auth = '', pwRow = null, pwIn
     if (data.suggested_host) {
       $('c2Host').value = data.suggested_host;
       if (GCS.syncRtspHostFromDrone) GCS.syncRtspHostFromDrone(data.suggested_host);
+      if (GCS.saveConnectionPrefs) GCS.saveConnectionPrefs();
     }
     $('c2AckMsg').textContent = data.message || '';
     if (data.needs_password && pwRow) { pwRow.hidden = false; if (pwInput) pwInput.focus(); return; }
@@ -279,7 +281,21 @@ $('droneConnBtn').onclick = openDroneConnModal;
 $('closeDroneConnDialog').onclick = () => $('droneConnDialog').close();
 $('c2Mode').onchange = () => syncC2Inputs(true);
 $('connectDrone').onclick = connectDrone;
-$('connectManualDrone').onclick = () => { $('c2Mode').value = 'udp'; connectDrone(); };
+$('connectManualDrone').onclick = () => {
+  $('c2Mode').value = 'udp';
+  const host = $('c2Host').value.trim();
+  if (host && GCS.syncRtspHostFromDrone) GCS.syncRtspHostFromDrone(host);
+  if (GCS.saveConnectionPrefs) GCS.saveConnectionPrefs();
+  connectDrone();
+};
+$('c2Host').addEventListener('change', () => {
+  const host = $('c2Host').value.trim();
+  if (host && GCS.syncRtspHostFromDrone) GCS.syncRtspHostFromDrone(host);
+  if (GCS.saveConnectionPrefs) GCS.saveConnectionPrefs();
+});
+$('c2Port').addEventListener('change', () => {
+  if (GCS.saveConnectionPrefs) GCS.saveConnectionPrefs();
+});
 $('disconnectDrone').onclick = disconnectDrone;
 $('scanDrones').onclick = scanDrones;
 $('pingDrone').onclick = pingDrone;

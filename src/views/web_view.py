@@ -22,6 +22,7 @@ from src.controllers.session_controller import GCSSessionController
 from src.controllers.tracking_workflow import list_sample_videos
 from src.models.c2 import connect_wifi_ssid, scan_drones_and_wifi
 from src.models.detector import UAVDetector
+from src.models.stream import probe_stream_url
 from src.views.http_utils import (
     JsonHTTPRequestHandler,
     configure_runtime_logging,
@@ -195,6 +196,14 @@ class GCSRequestHandler(JsonHTTPRequestHandler):
             ))
         elif path == "/api/target/unlock":
             self.reply_json(200, worker.unlock_target(reason=str(body.get("reason", "USER_UNLOCK"))))
+        elif path == "/api/stream/probe":
+            raw_to = body.get("timeout")
+            try:
+                timeout_sec = 1.5 if raw_to is None else float(raw_to)
+            except (ValueError, TypeError):
+                self.reply_json(400, {"error": "invalid_probe_params"})
+                return
+            self.reply_json(200, probe_stream_url(str(body.get("url", "")), timeout_sec=timeout_sec))
         else:
             self.reply(404)
 

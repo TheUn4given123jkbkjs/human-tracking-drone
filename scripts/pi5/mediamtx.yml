@@ -1,0 +1,17 @@
+# MediaMTX configuration for Raspberry Pi 5 UAV Camera -> RTSP
+# Stream URL: rtsp://<PI5_IP>:8554/live
+
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp, udp]
+
+paths:
+  live:
+    source: rpiCamera
+    rpiCameraWidth: 1280
+    rpiCameraHeight: 720
+    rpiCameraFPS: 30
+    rpiCameraBitrate: 2500000
+    rpiCameraIDRPeriod: 30
+    rpiCameraAfMode: auto
+    rpiCameraExposure: sport

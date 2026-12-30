@@ -5,10 +5,12 @@ Hỗ trợ SPReID / PRGP Mask-Weighted Spatial Pooling trên `conv5 (16×8)` dù
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+PART_STRIPS: Tuple[Tuple[int, int], ...] = ((0, 5), (5, 11), (11, 16))
 
 
 def _masked_spatial_pool(
@@ -25,6 +27,32 @@ def _masked_spatial_pool(
     else:
         v = global_avgpool(x).flatten(1)
     return fc(v)
+
+
+def _masked_spatial_pool_with_parts(
+    x: torch.Tensor,
+    global_avgpool: nn.Module,
+    fc: nn.Module,
+    spatial_mask: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass Global + 3-Part `conv5 (16×8)` Mask-Weighted Pooling (bit-exact global)."""
+    g_emb = _masked_spatial_pool(x, global_avgpool, fc, spatial_mask)
+    part_list: List[torch.Tensor] = []
+    vis_list: List[torch.Tensor] = []
+    for r0, r1 in PART_STRIPS:
+        xs = x[:, :, r0:r1, :]
+        if spatial_mask is not None:
+            ms = spatial_mask[:, :, r0:r1, :].to(dtype=x.dtype)
+            vis_s = ms.float().mean(dim=(2, 3)).squeeze(1).clamp(0.0, 1.0)
+            vs = (xs * ms).sum(dim=(2, 3)) / ms.sum(dim=(2, 3)).clamp_min(1e-4)
+        else:
+            vis_s = torch.ones((x.shape[0],), device=x.device, dtype=torch.float32)
+            vs = xs.mean(dim=(2, 3))
+        part_list.append(fc(vs))
+        vis_list.append(vis_s)
+    part_embs = torch.stack(part_list, dim=1)
+    part_vis = torch.stack(vis_list, dim=1)
+    return g_emb, part_embs, part_vis
 
 
 class _ConvLayer(nn.Module):
@@ -166,8 +194,15 @@ class OSNet(nn.Module):
             blocks.append(nn.Sequential(_Conv1x1(out_channels, out_channels), nn.AvgPool2d(kernel_size=2, stride=2)))
         return nn.Sequential(*blocks)
 
-    def forward(self, x: torch.Tensor, spatial_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        spatial_mask: Optional[torch.Tensor] = None,
+        return_parts: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         x = self.conv5(self.conv4(self.conv3(self.conv2(self.maxpool(self.conv1(x))))))
+        if return_parts:
+            return _masked_spatial_pool_with_parts(x, self.global_avgpool, self.fc, spatial_mask)
         return _masked_spatial_pool(x, self.global_avgpool, self.fc, spatial_mask)
 
 
@@ -227,8 +262,15 @@ class OSNetAIN(nn.Module):
         self.global_avgpool = nn.AdaptiveAvgPool2d(1)
         self.fc = nn.Sequential(nn.Linear(512, self.feature_dim), nn.BatchNorm1d(self.feature_dim))
 
-    def forward(self, x: torch.Tensor, spatial_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        spatial_mask: Optional[torch.Tensor] = None,
+        return_parts: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         x = self.conv5(self.conv4(self.pool3(self.conv3(self.pool2(self.conv2(self.maxpool(self.conv1(x))))))))
+        if return_parts:
+            return _masked_spatial_pool_with_parts(x, self.global_avgpool, self.fc, spatial_mask)
         return _masked_spatial_pool(x, self.global_avgpool, self.fc, spatial_mask)
 
 

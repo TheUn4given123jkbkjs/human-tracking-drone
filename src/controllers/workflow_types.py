@@ -221,6 +221,7 @@ def record_step_telemetry(
             "mem_active": len(mb.active_tracks) if mb is not None else len(step.raw_detections),
             "mem_dormant": len(getattr(mb, "dormant_tracks", {})) if mb is not None else 0,
             "mem_lost": len(mb.lost_tracks) if mb is not None else 0,
+            "consolidated_people": int(getattr(mb, "consolidated_unique_people", len(step.raw_detections))) if mb is not None else 0,
             "proto_total": int(proto_cache.get("total", 0)),
             "ema_locked_this": int(getattr(mb, "ema_locked_this_frame", 0)) if mb is not None else 0,
             "reid_total": step.reid_total, "fsm_state": step.fsm_state, "center_offset": step.center_offset,

@@ -56,7 +56,11 @@ const copy = {
     confirmStopLive:'Luồng AI đang chạy trực tiếp. Bạn có chắc muốn dừng để chuyển sang Mô phỏng?',
     c2Connecting:'Đang kết nối…', c2ConnectFail:'Yêu cầu kết nối thất bại.',
     scanFailed:'Quét thiết bị thất bại.', wifiConnectFail:'Yêu cầu kết nối Wi-Fi thất bại.',
-    mdlSegUavV2:'yolo26n_seg_uav_v2 (Mask Đa góc nhìn v2)', mdlSegUav:'yolo26n_seg_uav (Mask UAV Cao v1)', mdlSegCoco:'yolo26n_seg (Mask Cận cảnh)', mdlBoxUav:'yolo26n_merged (BBox UAV Đối chứng)'
+    mdlSegUavV2:'yolo26n_seg_uav_v2 (Mask Đa góc nhìn v2)', mdlSegUav:'yolo26n_seg_uav (Mask UAV Cao v1)', mdlSegCoco:'yolo26n_seg (Mask Cận cảnh)', mdlBoxUav:'yolo26n_merged (BBox UAV Đối chứng)',
+    testStreamBtn:'Test RTSP', probingStream:'Đang kiểm tra kết nối luồng…', probeOk:'Kết nối RTSP sẵn sàng',
+    probePortClosed:'Cổng RTSP đang đóng — hãy bật MediaMTX trên Pi 5', probeTimeout:'Hết thời gian chờ kết nối tới thiết bị',
+    probeDnsError:'Không tìm thấy địa chỉ máy chủ', probeInvalidUrl:'Địa chỉ luồng không hợp lệ',
+    probeNeedServer:'Chỉ kiểm tra được khi chạy qua ./run'
   },
   en: {
     mode:'Mode', demo:'Demo', live:'Live mode', fullscreen:'Full screen', exitFullscreen:'Exit full screen',
@@ -109,7 +113,11 @@ const copy = {
     confirmStopLive:'Live AI stream is running. Stop it and switch to Demo mode?',
     c2Connecting:'Connecting…', c2ConnectFail:'Connection request failed.',
     scanFailed:'Scan failed.', wifiConnectFail:'Wi-Fi connect request failed.',
-    mdlSegUavV2:'yolo26n_seg_uav_v2 (Multi-View UAV Mask v2)', mdlSegUav:'yolo26n_seg_uav (High-Alt UAV Mask v1)', mdlSegCoco:'yolo26n_seg (Close-range Mask)', mdlBoxUav:'yolo26n_merged (UAV BBox Baseline)'
+    mdlSegUavV2:'yolo26n_seg_uav_v2 (Multi-View UAV Mask v2)', mdlSegUav:'yolo26n_seg_uav (High-Alt UAV Mask v1)', mdlSegCoco:'yolo26n_seg (Close-range Mask)', mdlBoxUav:'yolo26n_merged (UAV BBox Baseline)',
+    testStreamBtn:'Test RTSP', probingStream:'Probing stream connection…', probeOk:'RTSP stream reachable',
+    probePortClosed:'RTSP port is closed — start MediaMTX on Pi 5', probeTimeout:'Connection probe timed out',
+    probeDnsError:'Could not resolve host', probeInvalidUrl:'Invalid stream URL',
+    probeNeedServer:'Probe requires the local GCS server (./run)'
   },
   cs: {
     mode:'Režim', demo:'Ukázka', live:'Živý režim', fullscreen:'Celá obrazovka', exitFullscreen:'Ukončit celou obrazovku',
@@ -162,7 +170,11 @@ const copy = {
     confirmStopLive:'Živý AI proud běží. Chcete jej zastavit a přepnout do ukázky?',
     c2Connecting:'Připojování…', c2ConnectFail:'Požadavek na připojení selhal.',
     scanFailed:'Vyhledávání selhalo.', wifiConnectFail:'Připojení k Wi-Fi selhalo.',
-    mdlSegUavV2:'yolo26n_seg_uav_v2 (Vícepohledová UAV Maska v2)', mdlSegUav:'yolo26n_seg_uav (UAV Maska v1)', mdlSegCoco:'yolo26n_seg (Blízká Maska)', mdlBoxUav:'yolo26n_merged (UAV BBox Základ)'
+    mdlSegUavV2:'yolo26n_seg_uav_v2 (Vícepohledová UAV Maska v2)', mdlSegUav:'yolo26n_seg_uav (UAV Maska v1)', mdlSegCoco:'yolo26n_seg (Blízká Maska)', mdlBoxUav:'yolo26n_merged (UAV BBox Základ)',
+    testStreamBtn:'Test RTSP', probingStream:'Ověřuji připojení proudu…', probeOk:'RTSP proud je dostupný',
+    probePortClosed:'Port RTSP je zavřený — spusťte MediaMTX na Pi 5', probeTimeout:'Vypršel časový limit připojení',
+    probeDnsError:'Nelze přeložit adresu hostitele', probeInvalidUrl:'Neplatná adresa proudu',
+    probeNeedServer:'Test vyžaduje lokální server (./run)'
   }
 };
 

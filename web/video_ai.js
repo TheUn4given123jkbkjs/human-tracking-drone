@@ -7,6 +7,83 @@ const {$, state, t, fetchWithTimeout} = GCS;
 let streamErrorCount = 0;
 let streamFallbackMode = false;
 let streamReconnectTimer = null;
+let savedRtspUrl = '';
+
+const PREFS_KEY = 'gcs_pi5_prefs';
+const VALID_SOURCES = ['rtsp', 'file', 'camera', 'g3'];
+const URL_HOST_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\/?#\s@]+@)?(\[[0-9a-fA-F:]+\]|[^\/:?#\s@]+)(:\d+)?([\/?#].*)?$/;
+const VALID_HOST_RE = /^(\[[0-9a-fA-F:]+\]|[^\/:?#\s@]+)$/;
+const PROBE_STATUS_I18N = {
+  ok: 'probeOk',
+  port_closed: 'probePortClosed',
+  timeout: 'probeTimeout',
+  dns_error: 'probeDnsError',
+  invalid_url: 'probeInvalidUrl'
+};
+
+function extractHostFromUrl(url) {
+  if (typeof url !== 'string') return '';
+  const m = URL_HOST_RE.exec(url.trim());
+  return m ? m[3] : '';
+}
+
+function replaceUrlHost(url, host) {
+  const cleanHost = typeof host === 'string' ? host.trim() : '';
+  const cur = typeof url === 'string' ? url.trim() : '';
+  if (!cleanHost || !VALID_HOST_RE.test(cleanHost)) return cur;
+  if (!cur || cur === '0') return 'rtsp://' + cleanHost + ':8554/live';
+  const m = URL_HOST_RE.exec(cur);
+  if (!m) return 'rtsp://' + cleanHost + ':8554/live';
+  return m[1] + (m[2] || '') + cleanHost + (m[4] || '') + (m[5] || '');
+}
+
+function saveConnectionPrefs() {
+  const srcEl = $('sourceType');
+  const inpEl = $('sourceInput');
+  const hostEl = $('c2Host');
+  const portEl = $('c2Port');
+  const sourceType = srcEl && VALID_SOURCES.includes(srcEl.value) ? srcEl.value : 'rtsp';
+  const rawInp = inpEl ? inpEl.value.trim() : '';
+  if (sourceType !== 'camera' && extractHostFromUrl(rawInp)) savedRtspUrl = rawInp;
+  const c2Host = hostEl ? hostEl.value.trim() : '';
+  const portNum = portEl ? Number(portEl.value) : 14555;
+  const payload = {
+    sourceType,
+    rtspUrl: savedRtspUrl || (extractHostFromUrl(rawInp) ? rawInp : ''),
+    c2Host: VALID_HOST_RE.test(c2Host) ? c2Host : '',
+    c2Port: Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : 14555
+  };
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(payload)); } catch {}
+  return payload;
+}
+
+function loadConnectionPrefs() {
+  let raw = null;
+  try { raw = localStorage.getItem(PREFS_KEY); } catch { return null; }
+  if (!raw) return null;
+  let data;
+  try { data = JSON.parse(raw); } catch { return null; }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+
+  const validSource = typeof data.sourceType === 'string' && VALID_SOURCES.includes(data.sourceType) ? data.sourceType : null;
+  const validRtsp = typeof data.rtspUrl === 'string' && data.rtspUrl.length <= 512 && extractHostFromUrl(data.rtspUrl) ? data.rtspUrl.trim() : null;
+  const validHost = typeof data.c2Host === 'string' && data.c2Host.length <= 253 && VALID_HOST_RE.test(data.c2Host.trim()) ? data.c2Host.trim() : null;
+  const portVal = Number(data.c2Port);
+  const validPort = Number.isInteger(portVal) && portVal >= 1 && portVal <= 65535 ? portVal : null;
+
+  if (validHost && $('c2Host')) $('c2Host').value = validHost;
+  if (validPort && $('c2Port')) $('c2Port').value = String(validPort);
+  if (validRtsp) {
+    savedRtspUrl = validRtsp;
+    if ($('sourceInput')) $('sourceInput').value = validRtsp;
+  } else if (validHost && $('sourceInput')) {
+    savedRtspUrl = replaceUrlHost($('sourceInput').value, validHost);
+    $('sourceInput').value = savedRtspUrl;
+  }
+  if (validSource && $('sourceType')) $('sourceType').value = validSource;
+  syncSourceInputs();
+  return {sourceType: validSource, rtspUrl: validRtsp, c2Host: validHost, c2Port: validPort};
+}
 
 function sourceChipText() {
   const src = $('sourceType').value;
@@ -24,18 +101,28 @@ function syncSourceInputs() {
   $('videoSelectWrap').hidden = !showFile;
   $('sourceInputWrap').hidden = !showInput;
   $('g3HintText').hidden = src !== 'g3';
+  if ($('testStreamBtn')) $('testStreamBtn').hidden = src !== 'rtsp';
+  if (src !== 'rtsp' && $('streamProbeMsg')) {
+    $('streamProbeMsg').hidden = true;
+    $('streamProbeMsg').textContent = '';
+  }
   if (src === 'camera') {
+    const curVal = $('sourceInput').value.trim();
+    if (extractHostFromUrl(curVal)) savedRtspUrl = curVal;
     $('sourceInputLabel').textContent = t('camIdLabel');
     $('sourceInput').placeholder = '0';
-    if (!$('sourceInput').value || $('sourceInput').value.startsWith('rtsp') || $('sourceInput').value.startsWith('http')) {
+    if (!curVal || curVal.startsWith('rtsp') || curVal.startsWith('http')) {
       $('sourceInput').value = '0';
     }
   } else if (src === 'rtsp') {
     $('sourceInputLabel').textContent = t('rtspUrlLabel');
     const host = $('c2Host').value.trim() || '192.168.4.1';
     $('sourceInput').placeholder = 'rtsp://' + host + ':8554/live';
-    if (!$('sourceInput').value || $('sourceInput').value === '0') {
-      $('sourceInput').value = 'rtsp://' + host + ':8554/live';
+    const curVal = $('sourceInput').value.trim();
+    if (!curVal || curVal === '0') {
+      $('sourceInput').value = savedRtspUrl || ('rtsp://' + host + ':8554/live');
+    } else if (extractHostFromUrl(curVal)) {
+      savedRtspUrl = curVal;
     }
   }
   const titleMap = {g3: t('g3Title'), file: t('srcFile'), camera: t('srcCam'), rtsp: t('srcRtsp')};
@@ -44,10 +131,64 @@ function syncSourceInputs() {
 }
 
 function syncRtspHostFromDrone(host) {
-  if (!host) return;
-  const cur = $('sourceInput').value.trim();
-  if (!cur || cur === '0' || cur === 'rtsp://192.168.4.1:8554/live' || cur.startsWith('rtsp://')) {
-    $('sourceInput').value = 'rtsp://' + host + ':8554/live';
+  const cleanHost = typeof host === 'string' ? host.trim() : '';
+  if (!cleanHost || !VALID_HOST_RE.test(cleanHost)) return;
+  const srcType = $('sourceType') ? $('sourceType').value : 'rtsp';
+  const baseUrl = srcType === 'camera'
+    ? savedRtspUrl
+    : ($('sourceInput') ? $('sourceInput').value.trim() : savedRtspUrl);
+  const nextUrl = replaceUrlHost(baseUrl, cleanHost);
+  savedRtspUrl = nextUrl;
+  if (srcType !== 'camera' && $('sourceInput')) {
+    if ($('sourceInput').value.trim() !== nextUrl) {
+      $('sourceInput').value = nextUrl;
+    }
+    if (srcType === 'rtsp') {
+      $('sourceInput').placeholder = 'rtsp://' + cleanHost + ':8554/live';
+    }
+  }
+}
+
+async function probeStream() {
+  const msgEl = $('streamProbeMsg');
+  const btn = $('testStreamBtn');
+  if (!msgEl) return;
+  msgEl.hidden = false;
+  if (location.protocol === 'file:') {
+    msgEl.style.color = 'var(--amber)';
+    msgEl.textContent = t('probeNeedServer');
+    return;
+  }
+  const url = $('sourceInput') ? $('sourceInput').value.trim() : '';
+  if (!url) {
+    msgEl.style.color = 'var(--amber)';
+    msgEl.textContent = t('probeInvalidUrl');
+    return;
+  }
+  if (btn) btn.disabled = true;
+  msgEl.style.color = 'var(--muted)';
+  msgEl.textContent = t('probingStream');
+  try {
+    const res = await fetchWithTimeout('/api/stream/probe', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({url, timeout: 3.0})
+    }, 7000);
+    const data = await res.json();
+    const status = data && data.status ? String(data.status) : (data && data.ok ? 'ok' : 'timeout');
+    const baseMsg = t(PROBE_STATUS_I18N[status] || 'probeTimeout');
+    const endpoint = data && data.host ? (data.host + (data.port ? ':' + data.port : '')) : '';
+    const latency = (data && typeof data.latency_ms === 'number' && Number.isFinite(data.latency_ms))
+      ? Math.round(data.latency_ms) + ' ms'
+      : '';
+    const meta = [endpoint, latency].filter(Boolean).join(' · ');
+    msgEl.style.color = status === 'ok' ? 'var(--teal)' : 'var(--amber)';
+    msgEl.textContent = meta ? (baseMsg + ' (' + meta + ')') : baseMsg;
+  } catch {
+    msgEl.style.color = 'var(--amber)';
+    msgEl.textContent = t('probeTimeout');
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -308,16 +449,34 @@ function openVideoAiModal() {
 try { applyVideoFit(localStorage.getItem('gcs_video_fit') || 'contain', false); }
 catch { applyVideoFit('contain', false); }
 
+function onSourceInputEdit() {
+  if ($('sourceType').value !== 'rtsp') return;
+  const val = $('sourceInput').value.trim();
+  const host = extractHostFromUrl(val);
+  if (host) {
+    savedRtspUrl = val;
+    if ($('c2Host') && $('c2Host').value.trim() !== host) {
+      $('c2Host').value = host;
+    }
+  }
+  if ($('streamProbeMsg')) $('streamProbeMsg').hidden = true;
+  saveConnectionPrefs();
+}
+
 $('videoFit').onchange = ev => applyVideoFit(ev.target.value, true);
 $('videoAiBtn').onclick = openVideoAiModal;
 $('closeVideoAiDialog').onclick = () => $('videoAiDialog').close();
-$('videoAiForm').onsubmit = ev => { ev.preventDefault(); $('videoAiDialog').close(); syncSourceInputs(); startCamera(); };
-$('sourceType').onchange = syncSourceInputs;
+$('videoAiForm').onsubmit = ev => { ev.preventDefault(); $('videoAiDialog').close(); syncSourceInputs(); saveConnectionPrefs(); startCamera(); };
+$('sourceType').onchange = () => { syncSourceInputs(); saveConnectionPrefs(); };
+$('sourceInput').addEventListener('input', onSourceInputEdit);
+$('sourceInput').addEventListener('change', onSourceInputEdit);
+if ($('testStreamBtn')) $('testStreamBtn').onclick = probeStream;
 $('startCamera').onclick = startCamera;
 $('stopCamera').onclick = stopCamera;
 
 Object.assign(GCS, {
-  sourceChipText, syncSourceInputs, syncRtspHostFromDrone, loadOptions,
+  extractHostFromUrl, replaceUrlHost, saveConnectionPrefs, loadConnectionPrefs,
+  sourceChipText, syncSourceInputs, syncRtspHostFromDrone, probeStream, loadOptions,
   updateCamera, startCamera, stopCamera, openVideoAiModal, applyVideoFit
 });
 })();

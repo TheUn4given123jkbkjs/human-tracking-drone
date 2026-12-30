@@ -168,9 +168,14 @@
         <label id="videoSelectWrap" style="grid-column:1/-1" hidden><span data-i="videoFileLabel">Tệp video mẫu</span>
           <select id="videoSelect"></select>
         </label>
-        <label id="sourceInputWrap" style="grid-column:1/-1"><span id="sourceInputLabel" data-i="rtspUrlLabel">Địa chỉ luồng RTSP</span>
-          <input id="sourceInput" type="text" value="rtsp://192.168.4.1:8554/live" placeholder="rtsp://192.168.4.1:8554/live">
-        </label>
+        <div id="sourceInputWrap" style="grid-column:1/-1;display:grid;gap:.3rem;font-size:.8rem">
+          <label for="sourceInput" id="sourceInputLabel" data-i="rtspUrlLabel">Địa chỉ luồng RTSP</label>
+          <div class="dialog-row" style="flex-wrap:nowrap">
+            <input id="sourceInput" type="text" value="rtsp://192.168.4.1:8554/live" placeholder="rtsp://192.168.4.1:8554/live" style="flex:1 1 auto;width:auto">
+            <button id="testStreamBtn" type="button" data-i="testStreamBtn">Test RTSP</button>
+          </div>
+          <p id="streamProbeMsg" class="c2-ack" role="status" hidden></p>
+        </div>
       </div>
       <p id="g3HintText" class="subtle" style="margin-top:.55rem" data-i="g3HintNote" hidden>Mở ứng dụng Goggle 3 LiveView và bấm Connect trước khi bật AI.</p>
       <div class="dialog-checks" style="margin-top:.65rem">

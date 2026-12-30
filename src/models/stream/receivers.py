@@ -291,7 +291,7 @@ class RTSPStreamReceiver(BaseStreamReceiver):
             old_opts = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
             try:
                 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
-                    f"rtsp_transport;{proto}|fflags;nobuffer|flags;low_delay|max_delay;500000|stimeout;3000000"
+                    f"rtsp_transport;{proto}|fflags;nobuffer|flags;low_delay|max_delay;100000|timeout;3000000"
                 )
                 cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
             finally:
@@ -299,7 +299,10 @@ class RTSPStreamReceiver(BaseStreamReceiver):
                     os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = old_opts
                 else:
                     os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
-        return cap if (cap is not None and cap.isOpened()) else None
+        if cap is not None and cap.isOpened():
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            return cap
+        return None
 
     def _open_initial_in_worker(self) -> Tuple[Optional[cv2.VideoCapture], Optional[np.ndarray]]:
         cap = self._open_capture(self.transport)
@@ -350,7 +353,8 @@ class RTSPStreamReceiver(BaseStreamReceiver):
                 return
             self.cap = cap
             self.height, self.width = first_frame.shape[:2]
-            self.fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            self.fps = raw_fps if 5.0 <= raw_fps <= 60.0 else 30.0
             self.is_connected = True
             self._slot.publish(first_frame, track_fps=False)
             self._open_ok = True

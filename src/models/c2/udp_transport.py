@@ -34,6 +34,7 @@ class UDPJsonDroneLink(BaseDroneLink):
         heartbeat_interval: float = 1.0,
         lost_timeout_sec: float = 3.5,
         memory_bank: Any = None,
+        offset_send_hz: float = 20.0,
         **kwargs,
     ):
         super().__init__(memory_bank=memory_bank)
@@ -42,6 +43,7 @@ class UDPJsonDroneLink(BaseDroneLink):
         self.local_port = int(local_port)
         self.heartbeat_interval = max(0.2, float(heartbeat_interval))
         self.lost_timeout_sec = max(1.0, float(lost_timeout_sec))
+        self._offset_min_interval: float = 1.0 / max(1.0, float(offset_send_hz))
         self.endpoint = f"udp://{self.remote_host}:{self.remote_port}"
 
         self._sock: Optional[socket.socket] = None
@@ -53,6 +55,7 @@ class UDPJsonDroneLink(BaseDroneLink):
         self._pending_replies: Dict[str, Dict[str, Any]] = {}
         self._ping_counter = itertools.count(1)
         self._last_rx_mono: float = 0.0
+        self._last_offset_tx_mono: float = 0.0
 
     def _send_json(self, payload: Dict[str, Any]) -> None:
         sock = self._sock
@@ -105,6 +108,9 @@ class UDPJsonDroneLink(BaseDroneLink):
             except socket.timeout:
                 if self.connected and self._last_rx_mono > 0 and (time.monotonic() - self._last_rx_mono) > self.lost_timeout_sec:
                     self.link_state = "LOST"
+                continue
+            except ConnectionResetError:
+                # Windows Winsock báo WinError 10054 khi nhận ICMP Port Unreachable thoáng qua trên UDP
                 continue
             except OSError:
                 break
@@ -213,6 +219,7 @@ class UDPJsonDroneLink(BaseDroneLink):
         self.link_state = "DISCONNECTED"
         self.rtt_ms = None
         self._last_rx_mono = 0.0
+        self._last_offset_tx_mono = 0.0
         self.locked_target_id = None
         self.fsm_state = DroneFlightState.SEARCH_ALL_IDS.value
         self.last_center_offset = None
@@ -284,3 +291,45 @@ class UDPJsonDroneLink(BaseDroneLink):
             )
         self.last_ack = ack.to_dict()
         return ack
+
+    def update_fsm(
+        self,
+        active_track_ids: list,
+        frame_idx: int,
+        locked_bbox: Optional[Tuple[int, int, int, int]] = None,
+        frame_shape: Optional[Tuple[int, int]] = None,
+    ) -> Dict[str, Any]:
+        res = super().update_fsm(
+            active_track_ids,
+            frame_idx,
+            locked_bbox=locked_bbox,
+            frame_shape=frame_shape,
+        )
+        if (
+            self.connected
+            and self._sock is not None
+            and self.locked_target_id is not None
+            and self.last_center_offset is not None
+        ):
+            now_mono = time.monotonic()
+            if now_mono - self._last_offset_tx_mono >= self._offset_min_interval:
+                self._last_offset_tx_mono = now_mono
+                off = self.last_center_offset
+                dx = max(-1.0, min(1.0, float(off.get("dx", 0.0))))
+                dy = max(-1.0, min(1.0, float(off.get("dy", 0.0))))
+                payload = {
+                    "type": "TARGET_OFFSET",
+                    "target_id": int(self.locked_target_id),
+                    "dx": round(dx, 4),
+                    "dy": round(dy, 4),
+                    "dx_px": float(off.get("dx_px", 0.0)),
+                    "dy_px": float(off.get("dy_px", 0.0)),
+                    "fsm_state": self.fsm_state,
+                    "frame_idx": int(frame_idx),
+                    "ts": time.time(),
+                }
+                try:
+                    self._send_json(payload)
+                except (OSError, RuntimeError):
+                    pass
+        return res

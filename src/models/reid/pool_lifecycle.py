@@ -8,9 +8,11 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 
+from src.models.geometry import compute_iou
 from src.models.reid.crop_quality import is_exiting_border
 from src.models.reid.matcher import (
     compute_ambiguity_margin,
+    filter_clone_siblings,
     score_against_waiting_pool,
     solve_hungarian_reid,
 )
@@ -86,7 +88,7 @@ def _commit_tentative_match(
     p_ev = reacq.update(
         q_vec, prov_tr.last_bbox, frame_idx, allow_feature_update=True, slicing_mode=reacq.slicing_mode,
         other_active_max_sim=mb._max_other_active_sim(lost_id, q_vec, slicing_mode=reacq.slicing_mode),
-        inter_margin=mb.proto_inter_margin, quality_score=avg_q, is_border_clipped=False,
+        inter_margin=mb.proto_inter_margin, quality_score=avg_q, is_border_clipped=False, head_anchor=prov_tr.last_head_anchor,
     )
     if p_ev is not None:
         frame_events.append(p_ev)
@@ -97,8 +99,6 @@ def _commit_tentative_match(
     for r_k, c_v in list(mb.id_remap_table.items()):
         if c_v == prov_cid:
             mb.id_remap_table[r_k] = lost_id
-    if prov_cid > 0 and prov_cid == mb.next_canonical_id - 1 and prov_cid > lost_id:
-        mb.next_canonical_id -= 1
 
     current_ids.add(lost_id)
     mb.total_reacquired_count += 1
@@ -147,7 +147,7 @@ def confirm_tentative_reid(
 
         passing, all_scores = score_against_waiting_pool(
             mb, _t_getter, prov_tr.last_bbox, prov_tr.last_center, float(raw_detections[det_idx]["conf"]),
-            interacting[det_idx], -1, False, frame_idx, max_extrap, frame_diag, current_ids, include_dormant=True,
+            interacting[det_idx], -1, False, frame_idx, max_extrap, frame_diag, current_ids, include_dormant=True, head_anchor=prov_tr.last_head_anchor,
         )
         raw_id = raw_detections[det_idx]["raw_id"]
         if not passing:
@@ -158,7 +158,7 @@ def confirm_tentative_reid(
                     promote_provisional_to_canonical(mb, prov_cid, frame_idx, raw_id, frame_events, results[det_idx], current_ids)
             continue
 
-        margin, second_lid, second_score = compute_ambiguity_margin(passing, all_scores)
+        margin, second_lid, second_score = compute_ambiguity_margin(passing, all_scores, mb=mb)
         if second_lid is not None and margin < mb.ambiguity_margin:
             mb.total_ambiguous_skips += 1
             if not prov_tr.tentative_ambiguous_logged:
@@ -173,7 +173,10 @@ def confirm_tentative_reid(
                 if prov_cid < 0:
                     promote_provisional_to_canonical(mb, prov_cid, frame_idx, raw_id, frame_events, results[det_idx], current_ids)
             continue
-        tent_pairs.extend((comp, eff_s, det_idx, lid, anc, dst, rt) for comp, eff_s, lid, anc, dst, rt in passing)
+        tent_pairs.extend(
+            (comp, eff_s, det_idx, lid, anc, dst, rt)
+            for comp, eff_s, lid, anc, dst, rt in filter_clone_siblings(mb, passing)
+        )
 
     for _, eff_sim, det_idx, lost_id, best_anchor, dist_px, req_t in solve_hungarian_reid(tent_pairs):
         _commit_tentative_match(
@@ -207,14 +210,6 @@ def spawn_unmatched_tracks(
             assigned_id = mb._next_provisional_id
             mb._next_provisional_id -= 1
             mb.id_remap_table[raw_id] = assigned_id
-        elif (
-            raw_id in mb.id_remap_table
-            and mb.id_remap_table[raw_id] > 0
-            and mb.id_remap_table[raw_id] not in mb.active_tracks
-            and mb.id_remap_table[raw_id] not in mb.dormant_tracks
-            and mb.id_remap_table[raw_id] not in mb.lost_tracks
-        ):
-            assigned_id = mb.id_remap_table[raw_id]
         else:
             assigned_id = mb.next_canonical_id
             mb.next_canonical_id += 1
@@ -228,8 +223,11 @@ def spawn_unmatched_tracks(
             proto_min_thresh=mb.proto_min_thresh, proto_consist_sim=mb.proto_consist_sim,
             initial_quality=cand["q_score"] if cand["is_clean"] else 0.15,
             uses_deep_embedding=mb.extractor.uses_deep_embedding,
+            part_vectors=None if cand["from_unmasked_cache"] else cand.get("part_vecs"), part_vis=None if cand["from_unmasked_cache"] else cand.get("part_vis"),
         )
         new_tr.recent_border_clip = bool(cand["is_border_clipped"])
+        if cand.get("head_anchor") is not None:
+            new_tr.last_head_anchor = cand["head_anchor"]
         if use_provisional:
             new_tr.tentative_reid_active = new_tr.was_tentative = True
             new_tr.tentative_raw_id = raw_id
@@ -284,21 +282,23 @@ def _rotate_active_and_dormant(
             continue
         mb.dormant_tracks.pop(did, None)
         has_clean = any(p.quality_score >= 0.35 for p in dtr.prototypes)
+        is_mature_tent = (dtr.hits >= 15) or (len(dtr.prototypes) >= 2 and dtr.hits >= 10)
         is_glitch = (did < 0 or dtr.was_tentative) and (
-            (dtr.tentative_reid_active and len(dtr.tentative_clean_feats) < mb.tentative_min_clean)
-            or dtr.hits <= 3 or not has_clean
+            (not is_mature_tent)
+            or (dtr.tentative_reid_active and len(dtr.tentative_clean_feats) < mb.tentative_min_clean)
+            or not has_clean
         )
         if (not dtr.is_locked) and (is_glitch or (dtr.tentative_reid_active and not has_clean)):
             for rid in [r for r, c in mb.id_remap_table.items() if c == did]:
                 del mb.id_remap_table[rid]
-            if did > 0 and did == mb.next_canonical_id - 1 and did > 1:
-                mb.next_canonical_id -= 1
             continue
         target_lid = did
         if did < 0:
             target_lid = mb.next_canonical_id
             mb.next_canonical_id += 1
             dtr.track_id = target_lid
+            if hasattr(mb, "consolidator"):
+                mb.consolidator.register_id(target_lid)
             for rid in [r for r, c in mb.id_remap_table.items() if c == did]:
                 mb.id_remap_table[rid] = target_lid
             frame_events.append({
@@ -342,3 +342,148 @@ def rotate_and_expire_pools(
             del mb.lost_tracks[lid]
             for rid in [r for r, c in mb.id_remap_table.items() if c == lid]:
                 del mb.id_remap_table[rid]
+
+
+def _extract_shadow_feature(
+    mb: Any, frame: np.ndarray, cand: Dict[str, Any], slicing_mode: str, need_fallback: bool
+) -> Optional[np.ndarray]:
+    f_use = cand["feat_by_mode"].get(slicing_mode)
+    if f_use is None and cand["feat"] is not None:
+        if mb.extractor.uses_deep_embedding:
+            f_use = cand["feat"]
+        else:
+            f_use = mb.extractor.extract(frame, cand["bbox"], mode_override=slicing_mode)
+            cand["feat_by_mode"][slicing_mode] = f_use
+    if f_use is None and need_fallback:
+        f_use = mb.extractor.extract(frame, cand["bbox"], mode_override=slicing_mode)
+    return f_use
+
+
+def _commit_shadow_bridge(
+    mb: Any,
+    tr: TrackMemory,
+    mapped_cid: int,
+    in_dormant: bool,
+    idx_pos: int,
+    cand: Dict[str, Any],
+    frame_idx: int,
+    elapsed_sec: float,
+    dist: float,
+    sim: float,
+    results: List[Optional[Dict[str, Any]]],
+    current_ids: Set[int],
+    frame_events: List[Dict[str, Any]],
+) -> None:
+    (mb.dormant_tracks if in_dormant else mb.lost_tracks).pop(mapped_cid, None)
+    tr.exited_border = tr.tentative_reid_active = False
+    tr.tentative_clean_feats.clear()
+    f_upd = None if cand["from_unmasked_cache"] else cand["feat_by_mode"].get(tr.slicing_mode, cand["feat"])
+    other_sim = (
+        mb._max_other_active_sim(mapped_cid, f_upd, slicing_mode=tr.slicing_mode)
+        if (cand["is_clean"] and f_upd is not None)
+        else 0.0
+    )
+    p_ev = tr.update(
+        f_upd, cand["bbox"], frame_idx, allow_feature_update=cand["is_clean"],
+        slicing_mode=tr.slicing_mode, other_active_max_sim=other_sim,
+        inter_margin=mb.proto_inter_margin, quality_score=cand["q_score"],
+        is_border_clipped=cand["is_border_clipped"], conf=cand["conf"],
+        ema_scale=cand.get("ema_scale", 1.0), head_anchor=cand.get("head_anchor"),
+        part_vectors=None if cand["from_unmasked_cache"] else cand.get("part_vecs"), part_vis=None if cand["from_unmasked_cache"] else cand.get("part_vis"),
+    )
+    if p_ev is not None:
+        frame_events.append(p_ev)
+
+    mb.active_tracks[mapped_cid] = tr
+    current_ids.add(mapped_cid)
+    if in_dormant:
+        mb.total_dormant_recoveries += 1
+    mb.total_shadow_bridges = getattr(mb, "total_shadow_bridges", 0) + 1
+    cand.update({"canonical_id": mapped_cid, "track_id": mapped_cid, "reacquired": False})
+    results[idx_pos] = cand
+    pool_lbl = "dormant" if in_dormant else "lost"
+    frame_events.append({
+        "type": "SHADOW_BRIDGE", "f": frame_idx, "raw_id": cand["raw_id"], "track_id": mapped_cid,
+        "sim": round(sim, 3) if sim >= 0.0 else None, "dist": round(dist, 1),
+        "elapsed_sec": round(elapsed_sec, 3), "from_pool": pool_lbl,
+        "detail": (
+            f"raw#{cand['raw_id']}→#{mapped_cid} Shadow Bridge "
+            f"({pool_lbl}, gap={elapsed_sec:.2f}s, dist={dist:.0f}px, sim={sim:.2f})"
+        ),
+    })
+
+
+def try_shadow_bridge_recovery(
+    mb: Any,
+    frame: np.ndarray,
+    frame_idx: int,
+    reid_indices: List[int],
+    cands: List[Dict[str, Any]],
+    results: List[Optional[Dict[str, Any]]],
+    current_ids: Set[int],
+    frame_events: List[Dict[str, Any]],
+    frame_diag: float,
+) -> List[int]:
+    """Khôi phục trực tiếp qua Shadow Bridge (<= shadow_window_sec) với 4 cổng chống hijack."""
+    shadow_win = float(getattr(mb, "shadow_window_sec", 2.0))
+    if not reid_indices or shadow_win <= 0.0 or not (mb.dormant_tracks or mb.lost_tracks):
+        return reid_indices
+
+    remaining: List[int] = []
+    for idx_pos in reid_indices:
+        if results[idx_pos] is not None:
+            continue
+        cand = cands[idx_pos]
+        raw_id = cand["raw_id"]
+        mapped_cid = mb.id_remap_table.get(raw_id)
+        if mapped_cid is None or mapped_cid <= 0 or mapped_cid in mb.active_tracks or mapped_cid in current_ids:
+            remaining.append(idx_pos)
+            continue
+
+        in_dormant = mapped_cid in mb.dormant_tracks
+        tr = mb.dormant_tracks.get(mapped_cid) if in_dormant else mb.lost_tracks.get(mapped_cid)
+        if tr is None:
+            remaining.append(idx_pos)
+            continue
+
+        elapsed_sec = (
+            float(tr.lost_elapsed_sec)
+            if tr.lost_elapsed_sec > 0.0
+            else max(0.0, float(frame_idx - tr.last_seen_frame) / max(1.0, float(mb.assumed_fps)))
+        )
+        dist = float(np.hypot(cand["center"][0] - tr.last_center[0], cand["center"][1] - tr.last_center[1]))
+        r_shadow = max(120.0, 2.2 * float(tr.last_box_size), 0.30 * float(frame_diag))
+        spatial_ok = (dist <= r_shadow) or (compute_iou(cand["bbox"], tr.last_bbox) >= 0.15)
+        time_ok = elapsed_sec <= (shadow_win + 1e-6)
+
+        if not (time_ok and spatial_ok):
+            mb.id_remap_table.pop(raw_id, None)
+            cand["had_prior_remap"] = False
+            cand["canonical_id"] = cand["track_id"] = -1
+            remaining.append(idx_pos)
+            continue
+
+        has_proto = bool(tr.prototypes) or (tr.mean_feature.size > 0)
+        f_use = _extract_shadow_feature(mb, frame, cand, tr.slicing_mode, need_fallback=has_proto)
+        has_feat = (f_use is not None) and (f_use.size > 0) and (float(np.linalg.norm(f_use)) > 1e-6)
+        sim_t = float(mb.similarity_thresh)
+        req_sanity = max(0.58, sim_t) if (tr.exited_border and elapsed_sec > 0.6) else max(0.42, sim_t - 0.16)
+        if has_proto and has_feat:
+            sim = float(tr.compute_similarity(f_use, cand_parts=cand.get("part_vecs"), cand_vis=cand.get("part_vis"), attention_mode=getattr(mb, "attention_mode", "mini_attn")))
+            app_ok = sim >= req_sanity
+        else:
+            sim = -1.0
+            app_ok = not (tr.exited_border and elapsed_sec > 0.6)
+
+        if not app_ok:
+            mb.id_remap_table.pop(raw_id, None)
+            cand["had_prior_remap"] = False
+            cand["canonical_id"] = cand["track_id"] = -1
+            remaining.append(idx_pos)
+            continue
+
+        _commit_shadow_bridge(
+            mb, tr, mapped_cid, in_dormant, idx_pos, cand, frame_idx,
+            elapsed_sec, dist, sim, results, current_ids, frame_events,
+        )
+    return remaining

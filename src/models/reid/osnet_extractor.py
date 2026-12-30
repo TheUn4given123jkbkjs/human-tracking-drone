@@ -126,7 +126,7 @@ class OSNetReIDExtractor:
                     with torch.inference_mode():
                         test_u8 = torch.zeros((1, self.INPUT_H, self.INPUT_W, 3), device=dev, dtype=torch.uint8)
                         test_m = torch.ones((1, 1, self.FEAT_H, self.FEAT_W), device=dev, dtype=torch.float32)
-                        _ = self._forward_gpu_u8(test_u8, test_m)
+                        _ = self._forward_gpu_u8_with_parts(test_u8, test_m)
                     torch.cuda.synchronize(dev)
 
                     graph_tag = ""
@@ -145,15 +145,31 @@ class OSNetReIDExtractor:
         self.use_fp16 = self.use_cuda_graph = self._use_channels_last = False
         self.device_label = f"{self.arch_name}:cpu (FP32)"
 
-    def _forward_gpu_u8(self, inp_bgr_u8: torch.Tensor, spatial_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def _prep_gpu_u8(self, inp_bgr_u8: torch.Tensor) -> torch.Tensor:
         assert self.model is not None and self._gpu_inv_std is not None and self._gpu_mean_over_std is not None
         dtype = torch.float16 if self.use_fp16 else torch.float32
         x = inp_bgr_u8.flip(-1).permute(0, 3, 1, 2).to(dtype=dtype)
         x = x * self._gpu_inv_std - self._gpu_mean_over_std
-        if self._use_channels_last:
-            x = x.contiguous(memory_format=torch.channels_last)
+        return x.contiguous(memory_format=torch.channels_last) if self._use_channels_last else x
+
+    def _forward_gpu_u8(self, inp_bgr_u8: torch.Tensor, spatial_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        x = self._prep_gpu_u8(inp_bgr_u8)
+        assert self.model is not None
         emb = self.model(x, spatial_mask=spatial_mask).float()
         return F.normalize(emb, p=2, dim=1)
+
+    def _forward_gpu_u8_with_parts(
+        self,
+        inp_bgr_u8: torch.Tensor,
+        spatial_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        x = self._prep_gpu_u8(inp_bgr_u8)
+        assert self.model is not None
+        g, p, vis = self.model(x, spatial_mask=spatial_mask, return_parts=True)
+        g_n = F.normalize(g.float(), p=2, dim=1)
+        p_n = F.normalize(p.float(), p=2, dim=2)
+        out_all = torch.cat([g_n.unsqueeze(1), p_n], dim=1)
+        return out_all, vis.float()
 
     def _capture_cuda_graphs(self, dev: torch.device) -> bool:
         self._graphs.clear()
@@ -168,15 +184,15 @@ class OSNetReIDExtractor:
                 cap_stream.wait_stream(torch.cuda.current_stream(dev))
                 with torch.cuda.stream(cap_stream), torch.inference_mode():
                     for _ in range(3):
-                        _ = self._forward_gpu_u8(static_u8, static_mask)
+                        _ = self._forward_gpu_u8_with_parts(static_u8, static_mask)
                 torch.cuda.current_stream(dev).wait_stream(cap_stream)
                 torch.cuda.synchronize(dev)
 
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, stream=cap_stream), torch.inference_mode():
-                    static_out = self._forward_gpu_u8(static_u8, static_mask)
+                    static_out_all, static_vis = self._forward_gpu_u8_with_parts(static_u8, static_mask)
                 torch.cuda.synchronize(dev)
-                self._graphs[b] = (g, static_u8, static_mask, static_out, pinned_cpu, pinned_mask)
+                self._graphs[b] = (g, static_u8, static_mask, static_out_all, static_vis, pinned_cpu, pinned_mask)
             return True
         except Exception:
             self._graphs.clear()
@@ -208,10 +224,10 @@ class OSNetReIDExtractor:
         self,
         crops_chunk: Sequence[np.ndarray],
         masks_chunk: Optional[Sequence[Optional[np.ndarray]]] = None,
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, np.ndarray]:
         n = len(crops_chunk)
         bucket = 1 if n == 1 else (2 if n == 2 else 4)
-        g, static_u8, static_mask, static_out, pinned_cpu, pinned_mask = self._graphs[bucket]
+        g, static_u8, static_mask, static_out_all, static_vis, pinned_cpu, pinned_mask = self._graphs[bucket]
         buf_np, mask_np = pinned_cpu.numpy(), pinned_mask.numpy()
         for i, crop in enumerate(crops_chunk):
             cv2.resize(crop, (self.INPUT_W, self.INPUT_H), dst=buf_np[i], interpolation=cv2.INTER_LINEAR)
@@ -222,25 +238,32 @@ class OSNetReIDExtractor:
         static_u8.copy_(pinned_cpu, non_blocking=True)
         static_mask.copy_(pinned_mask, non_blocking=True)
         g.replay()
-        return static_out[:n].cpu().numpy().astype(np.float32, copy=True)
+        out_all = static_out_all[:n].cpu().numpy().astype(np.float32, copy=True)
+        out_vis = static_vis[:n].cpu().numpy().astype(np.float32, copy=True)
+        return out_all, out_vis
 
-    def _forward_valid_crops(
+    def _forward_valid_crops_with_parts(
         self,
         valid_crops: List[np.ndarray],
         valid_masks: List[Optional[np.ndarray]],
         has_any_mask: bool,
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, np.ndarray]:
         assert self.model is not None
         if self.use_cuda_graph and self._graphs:
             max_b = self.GRAPH_BUCKETS[-1]
-            chunks = [
+            pairs = [
                 self._run_cuda_chunk(
                     valid_crops[s : s + max_b],
                     valid_masks[s : s + max_b] if has_any_mask else None,
                 )
                 for s in range(0, len(valid_crops), max_b)
             ]
-            return np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]
+            if len(pairs) == 1:
+                return pairs[0]
+            return (
+                np.concatenate([p[0] for p in pairs], axis=0),
+                np.concatenate([p[1] for p in pairs], axis=0),
+            )
 
         if self.device.type == "cuda":
             u8_np = np.empty((len(valid_crops), self.INPUT_H, self.INPUT_W, 3), dtype=np.uint8)
@@ -252,7 +275,8 @@ class OSNetReIDExtractor:
             with torch.inference_mode():
                 inp_u8 = torch.from_numpy(u8_np).to(self.device, non_blocking=False)
                 inp_m = torch.from_numpy(m_np).to(self.device, non_blocking=False) if has_any_mask else None
-                return self._forward_gpu_u8(inp_u8, inp_m).cpu().numpy().astype(np.float32)
+                out_all, vis = self._forward_gpu_u8_with_parts(inp_u8, inp_m)
+                return out_all.cpu().numpy().astype(np.float32), vis.cpu().numpy().astype(np.float32)
 
         batch_np = self._preprocess_crops_cpu(valid_crops)
         m_np_cpu = None
@@ -264,20 +288,25 @@ class OSNetReIDExtractor:
         with torch.inference_mode():
             inp = torch.from_numpy(batch_np).to(self.device)
             inp_m = torch.from_numpy(m_np_cpu).to(self.device) if m_np_cpu is not None else None
-            emb = F.normalize(self.model(inp, spatial_mask=inp_m).float(), p=2, dim=1)
-            return emb.cpu().numpy().astype(np.float32)
+            g, p, vis = self.model(inp, spatial_mask=inp_m, return_parts=True)
+            g_n = F.normalize(g.float(), p=2, dim=1)
+            p_n = F.normalize(p.float(), p=2, dim=2)
+            out_all = torch.cat([g_n.unsqueeze(1), p_n], dim=1)
+            return out_all.cpu().numpy().astype(np.float32), vis.float().cpu().numpy().astype(np.float32)
 
-    def extract_batch(
+    def extract_batch_with_parts(
         self,
         crops: Sequence[np.ndarray],
         masks: Optional[Sequence[Optional[np.ndarray]]] = None,
-    ) -> List[np.ndarray]:
-        """Trích xuất hàng loạt vector 512-D chuẩn hóa L2 cho danh sách crop BGR (hỗ trợ SPReID conv5 mask)."""
+    ) -> Tuple[List[np.ndarray], List[Optional[np.ndarray]], List[Optional[np.ndarray]]]:
+        """Trích xuất đồng thời Global 512-D, 3 Part Tokens `(3, 512)` và Visibility `(3,)` trong 1 pass."""
         if not crops:
-            return []
-        out = [np.zeros(self.feature_dim, dtype=np.float32) for _ in crops]
+            return [], [], []
+        globals_out: List[np.ndarray] = [np.zeros(self.feature_dim, dtype=np.float32) for _ in crops]
+        parts_out: List[Optional[np.ndarray]] = [None for _ in crops]
+        vis_out: List[Optional[np.ndarray]] = [None for _ in crops]
         if not self.available or self.model is None:
-            return out
+            return globals_out, parts_out, vis_out
 
         valid_indices: List[int] = []
         valid_crops: List[np.ndarray] = []
@@ -291,13 +320,23 @@ class OSNetReIDExtractor:
                 valid_masks.append(m)
                 has_any_mask = has_any_mask or (m is not None)
         if not valid_crops:
-            return out
+            return globals_out, parts_out, vis_out
 
         with self._lock:
-            emb_np = self._forward_valid_crops(valid_crops, valid_masks, has_any_mask)
+            all_np, vis_np = self._forward_valid_crops_with_parts(valid_crops, valid_masks, has_any_mask)
         for pos, orig_idx in enumerate(valid_indices):
-            out[orig_idx] = emb_np[pos]
-        return out
+            globals_out[orig_idx] = all_np[pos, 0].copy()
+            parts_out[orig_idx] = all_np[pos, 1:].copy()
+            vis_out[orig_idx] = vis_np[pos].copy()
+        return globals_out, parts_out, vis_out
+
+    def extract_batch(
+        self,
+        crops: Sequence[np.ndarray],
+        masks: Optional[Sequence[Optional[np.ndarray]]] = None,
+    ) -> List[np.ndarray]:
+        """Trích xuất hàng loạt vector 512-D chuẩn hóa L2 cho danh sách crop BGR (hỗ trợ SPReID conv5 mask)."""
+        return self.extract_batch_with_parts(crops, masks=masks)[0]
 
     def extract(self, crop: np.ndarray, mask: Optional[np.ndarray] = None) -> np.ndarray:
         """Trích xuất 1 crop BGR duy nhất (tùy chọn kèm conv5 spatial mask)."""

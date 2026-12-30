@@ -7,6 +7,7 @@ from src.models.stream.g3_capture import (
     is_window_minimized,
     is_window_open,
 )
+from src.models.stream.probe import probe_stream_url
 from src.models.stream.receivers import (
     BaseStreamReceiver,
     CameraStreamReceiver,
@@ -29,4 +30,5 @@ __all__ = [
     "find_g3_window",
     "is_window_minimized",
     "is_window_open",
+    "probe_stream_url",
 ]
