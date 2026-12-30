@@ -1,0 +1,20 @@
+{
+  "exp_id": "20261230_phase9_d8ae599",
+  "category": "ablation_pipeline",
+  "phase": "Phase 9 (Crowd Cold-Archive, Pan-Aware GMC, Edge Monitor, 0-Facade 8-Layer)",
+  "date": "2026-12-30",
+  "git_commit": "d8ae599",
+  "detector_model": "yolo26n_seg_uav_v2",
+  "detector_sha256": "b5bcdde52d7683fc458afc756a6390a031fb2cc1d6c1d7ae566c479cf545277c",
+  "reid_model": "osnet_ain_x1_0",
+  "reid_sha256": "8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f",
+  "pytest_passed": 135,
+  "videos": [
+    {"video": "090216", "model": "yolo26n_seg_uav_v2", "frames": 300, "cov_pct": 100.0, "mask_pct": 100.0, "lock_pct": 100.0, "unique_ids": 3, "fps": 39.2, "memory_bank_kb": 51.4, "nms_calls": 0},
+    {"video": "153603", "model": "yolo26n_seg_uav_v2", "frames": 250, "cov_pct": 100.0, "mask_pct": 100.0, "lock_pct": 100.0, "unique_ids": 3, "fps": 42.9, "memory_bank_kb": 129.3, "nms_calls": 0},
+    {"video": "170330", "model": "yolo26n_seg_uav_v2", "frames": 250, "cov_pct": 100.0, "mask_pct": 100.4, "lock_pct": 86.4, "unique_ids": 9, "fps": 46.8, "memory_bank_kb": 154.3, "nms_calls": 0},
+    {"video": "215029", "model": "yolo26n_seg_uav_v2", "frames": 250, "cov_pct": 95.6, "mask_pct": 87.3, "lock_pct": 87.2, "unique_ids": 4, "fps": 52.0, "memory_bank_kb": 63.3, "pan_exits": 0, "nms_calls": 0},
+    {"video": "165655", "model": "yolo26n_seg_uav_v2", "frames": 7031, "unique_ids": 13, "new_id": 14, "reid_ok": 25, "shadow_bridge": 189, "tentative_wait": 71, "ema_locked": 89, "proto_reject": 6, "clone_merged": 0, "cold_archive_count": 4, "peak_rss_mb": 1921.04, "vram_mb": 74.74, "memory_bank_kb": 217.91, "active_threads": 2, "ai_work_ms": 17.83, "fps": 49.4, "nms_calls": 0},
+    {"video": "170157", "model": "yolo26n_seg_uav_v2", "frames": 4143, "unique_ids": 17, "new_id": 18, "reid_ok": 23, "shadow_bridge": 83, "gme_max_ms": 3.21, "pan_exits": 4, "cold_archive_count": 7, "peak_rss_mb": 1928.06, "vram_mb": 79.66, "memory_bank_kb": 345.93, "active_threads": 2, "ai_work_ms": 23.36, "fps": 43.0, "nms_calls": 0}
+  ]
+}

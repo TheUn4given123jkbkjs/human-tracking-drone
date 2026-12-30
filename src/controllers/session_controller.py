@@ -16,13 +16,19 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from src.config import DEFAULT_MODEL, DEFAULT_REID_ARCH, DEFAULT_TRACKER
-from src.controllers.tracking_workflow import (
-    TrackingStepResult,
-    TrackingWorkflow,
-    WorkflowConfig,
-    list_sample_videos,
+from src.controllers.session_helpers import (
+    build_default_session_config,
+    build_disconnected_drone_status,
+    build_idle_status_update,
+    build_initial_camera_status,
+    build_live_status_update,
+    build_no_target_lock_response,
+    build_not_connected_lock_response,
+    build_starting_status_update,
+    build_workflow_config,
+    normalize_session_config,
 )
+from src.controllers.tracking_workflow import TrackingStepResult, TrackingWorkflow
 from src.models.c2 import BaseDroneLink, DroneFlightState, DroneLinkFactory
 from src.models.tracker import UAVTracker
 
@@ -59,35 +65,8 @@ class GCSSessionController:
         self._drone_link: Optional[BaseDroneLink] = None
         self._telemetry_sink: Any = None
 
-        self._config: Dict[str, Any] = {
-            "source_type": "g3",
-            "source": "g3",
-            "model": DEFAULT_MODEL,
-            "tracker": DEFAULT_TRACKER,
-            "use_memory": True,
-            "reid_arch": DEFAULT_REID_ARCH,
-            "record": False,
-        }
-        self._status: Dict[str, Any] = {
-            "state": "idle",
-            "people": 0,
-            "fps": 0.0,
-            "inf_ms": 0.0,
-            "post_ms": 0.0,
-            "reid_count": 0,
-            "model": DEFAULT_MODEL,
-            "backend": "",
-            "source_type": "g3",
-            "source": "g3",
-            "frame_w": 0,
-            "frame_h": 0,
-            "locked_id": None,
-            "fsm_state": DroneFlightState.SEARCH_ALL_IDS.value,
-            "center_offset": None,
-            "recording": False,
-            "record_path": None,
-            "message": "",
-        }
+        self._config: Dict[str, Any] = build_default_session_config()
+        self._status: Dict[str, Any] = build_initial_camera_status()
 
     def attach_telemetry_sink(self, sink: Any) -> None:
         with self._lock:
@@ -100,22 +79,7 @@ class GCSSessionController:
         with self._lifecycle_lock:
             self._stop_camera_locked()
             with self._lock:
-                merged = dict(self._config)
-                if cfg:
-                    for k in ("source_type", "source", "model", "tracker", "use_memory", "reid_arch", "record"):
-                        if k in cfg and cfg[k] is not None:
-                            merged[k] = cfg[k]
-                st = str(merged.get("source_type", "g3")).strip().lower()
-                src = str(merged.get("source", "")).strip()
-                if st == "g3":
-                    src = "g3"
-                elif st == "camera" and not src:
-                    src = "0"
-                elif st == "file" and not src:
-                    vids = list_sample_videos()
-                    src = vids[0] if vids else "data/gettyimages-2281108543-640_adpp.mp4"
-                merged["source_type"] = st
-                merged["source"] = src
+                merged = normalize_session_config(self._config, cfg)
                 self._config = merged
 
                 run_stop = threading.Event()
@@ -124,11 +88,7 @@ class GCSSessionController:
                 run_gen = self._run_gen
                 self._latest_jpeg = None
                 self._last_detections = []
-                self._status.update({
-                    "state": "starting", "people": 0, "fps": 0.0, "inf_ms": 0.0, "post_ms": 0.0,
-                    "reid_count": 0, "model": merged["model"], "source_type": st, "source": src,
-                    "recording": bool(merged.get("record", False)), "record_path": None, "message": "",
-                })
+                self._status.update(build_starting_status_update(merged))
                 self._thread = threading.Thread(
                     target=self._run_loop, args=(dict(merged), run_stop, run_gen), daemon=True
                 )
@@ -154,7 +114,7 @@ class GCSSessionController:
             self._tracker = None
             self._last_detections = []
             link = self._drone_link
-            self._status.update({"state": "idle", "people": 0, "fps": 0.0, "recording": False, "message": ""})
+            self._status.update(build_idle_status_update())
         if link is not None:
             try:
                 link.attach_memory_bank(None)
@@ -232,34 +192,13 @@ class GCSSessionController:
     def _update_live_status(
         self, step: TrackingStepResult, stop_event: threading.Event, run_gen: int
     ) -> None:
-        fw = step.frame.shape[1] if step.frame is not None else 0
-        fh = step.frame.shape[0] if step.frame is not None else 0
-        updates = {
-            "people": len(step.active_ids),
-            "fps": round(step.fps, 1),
-            "ai_fps": round(step.ai_fps, 1),
-            "source_fps": round(step.source_fps, 1),
-            "ai_work_ms": round(step.timings.get("ai_work_ms", 0.0), 2),
-            "inf_ms": round(step.timings.get("inf_ms", 0.0), 2),
-            "post_ms": round(step.timings.get("post_ms", 0.0), 2),
-            "reid_count": step.reid_total,
-            "model": step.model_name,
-            "backend": step.backend_label,
-            "frame_w": fw,
-            "frame_h": fh,
-            "locked_id": step.locked_id,
-            "fsm_state": step.fsm_state,
-            "center_offset": step.center_offset,
-            "recording": step.recording,
-            "record_path": step.record_path,
-            "message": "",
-        }
+        updates, frame_size = build_live_status_update(step)
         with self._lock:
             if not (stop_event.is_set() or run_gen != self._run_gen):
                 self._status["state"] = "live"
                 self._status.update(updates)
             self._last_detections = step.detections_meta
-            self._frame_size = (fw, fh)
+            self._frame_size = frame_size
 
     def _build_session_workflow(
         self, cfg: Dict[str, Any], pub_fn: Callable[[str, Optional[bytes], Dict[str, Any]], None]
@@ -279,14 +218,8 @@ class GCSSessionController:
                 encode_state["last_ts"] = t0
             return (time.perf_counter() - t0) * 1000.0
 
-        wf_cfg = WorkflowConfig(
-            source_type=cfg["source_type"], source=cfg["source"], model=cfg["model"],
-            tracker=cfg.get("tracker", DEFAULT_TRACKER), use_memory=bool(cfg.get("use_memory", True)),
-            reid_backend=str(cfg.get("reid_backend", "hybrid")), reid_arch=cfg.get("reid_arch", DEFAULT_REID_ARCH),
-            record=bool(cfg.get("record", False)), loop_file=True, pace_file_fps=True,
-        )
         workflow = TrackingWorkflow(
-            config=wf_cfg,
+            config=build_workflow_config(cfg),
             frame_renderer=frame_renderer.render if frame_renderer is not None else None,
             frame_publisher=_submit_live_jpeg if jpeg_encoder is not None else None,
             on_loop_reset=frame_renderer.reset if (frame_renderer is not None and hasattr(frame_renderer, "reset")) else None,
@@ -407,12 +340,7 @@ class GCSSessionController:
         with self._lock:
             link = self._drone_link
         if link is None:
-            return {
-                "connected": False, "link_state": "DISCONNECTED", "mode": None, "endpoint": "",
-                "rtt_ms": None, "last_rx_age_sec": None, "tx_count": 0, "rx_count": 0,
-                "fsm_state": DroneFlightState.SEARCH_ALL_IDS.value, "locked_target_id": None,
-                "center_offset": None, "last_action": "MANUAL_PILOT_FLIGHT", "last_ack": None,
-            }
+            return build_disconnected_drone_status()
         return link.get_status()
 
     def _find_target_at_norm_point(self, norm_x: float, norm_y: float) -> Optional[int]:
@@ -428,22 +356,14 @@ class GCSSessionController:
         with self._lock:
             link = self._drone_link
         if link is None or not link.connected:
-            return {
-                "ok": False,
-                "status": "NOT_CONNECTED",
-                "message": "Chưa kết nối kênh tín hiệu Drone C2. Hãy bấm 'Kết nối Drone' trước khi khóa mục tiêu.",
-            }
+            return build_not_connected_lock_response()
         tid = (
             int(target_id)
             if target_id is not None
             else self._find_target_at_norm_point(float(norm_x or 0.0), float(norm_y or 0.0))
         )
         if tid is None:
-            return {
-                "ok": False,
-                "status": "NO_TARGET_AT_POINT",
-                "message": "Không có đối tượng nào tại vị trí vừa click.",
-            }
+            return build_no_target_lock_response()
         ack = link.send_lock_target(tid)
         with self._lock:
             if ack.status == "ACK_OK":

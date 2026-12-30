@@ -1,0 +1,22 @@
+{
+  "exp_id": "20261230_phase8_bee4e39",
+  "category": "ablation_pipeline",
+  "phase": "Phase 8 (Full 8-Layer + Mini-Attention)",
+  "date": "2026-12-30",
+  "git_commit": "bee4e39",
+  "detector_model": "yolo26n_seg_uav_v2",
+  "detector_sha256": "b5bcdde52d7683fc458afc756a6390a031fb2cc1d6c1d7ae566c479cf545277c",
+  "reid_model": "osnet_ain_x1_0",
+  "reid_sha256": "8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f",
+  "pytest_passed": 127,
+  "videos": [
+    {"video": "122135_f7500_9000", "model": "yolo26n_seg_uav_v2", "frames": 1500, "unique_ids": 12, "new_id": 12, "reid_ok": 14, "ambig": 0, "fps": 44.7, "nms_calls": 0},
+    {"video": "122135_f7500_9000", "model": "yolo26n_seg", "frames": 1500, "unique_ids": 17, "new_id": 18, "reid_ok": 13, "ambig": 0, "fps": 42.0, "nms_calls": 0},
+    {"video": "090216", "model": "yolo26n_seg_uav_v2", "frames": 300, "cov_pct": 100.0, "mask_pct": 100.0, "lock_pct": 100.0, "unique_ids": 3, "reid_ok": 0, "fps": 51.7, "nms_calls": 0},
+    {"video": "153603", "model": "yolo26n_seg_uav_v2", "frames": 250, "cov_pct": 100.0, "mask_pct": 100.1, "lock_pct": 100.0, "unique_ids": 3, "reid_ok": 2, "fps": 45.0, "nms_calls": 0},
+    {"video": "170330", "model": "yolo26n_seg_uav_v2", "frames": 250, "cov_pct": 100.0, "mask_pct": 98.8, "lock_pct": 89.2, "unique_ids": 8, "reid_ok": 4, "fps": 46.0, "nms_calls": 0},
+    {"video": "215029", "model": "yolo26n_seg_uav_v2", "frames": 250, "cov_pct": 95.6, "mask_pct": 87.4, "lock_pct": 87.2, "unique_ids": 4, "reid_ok": 2, "fps": 53.2, "nms_calls": 0},
+    {"video": "165655", "model": "yolo26n_seg_uav_v2", "frames": 7030, "unique_ids": 18, "new_id": 19, "reid_ok": 21, "shadow_bridge": 166, "tentative_wait": 106, "ema_locked": 167, "clone_merged": 2, "ai_work_ms": 30.92, "fps": 27.7, "nms_calls": 0},
+    {"video": "170157", "model": "yolo26n_seg_uav_v2", "frames": 4142, "unique_ids": 18, "new_id": 18, "reid_ok": 15, "shadow_bridge": 54, "tentative_wait": 72, "ema_locked": 104, "gme_max_ms": 9.57, "ai_work_ms": 29.63, "fps": 30.4, "nms_calls": 0}
+  ]
+}

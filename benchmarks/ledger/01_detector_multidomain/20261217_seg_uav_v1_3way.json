@@ -1,0 +1,50 @@
+{
+  "exp_id": "20261217_seg_uav_v1_3way",
+  "category": "detector_multidomain",
+  "date": "2026-12-17",
+  "hardware": "Google Colab GPU (T4/L4)",
+  "source_artifact": "models/yolo26n_seg_uav/benchmark_3way_seg_uav.txt",
+  "primary_model": "yolo26n_seg_uav",
+  "primary_model_sha256": "8e31a1fe3898bd7cadf0a53403fd5c6795bd41a0b4574421f0b9816c70fd53c1",
+  "rows": [
+    {
+      "model_id": "yolo26n_seg",
+      "label": "COCO_yolo26n_seg",
+      "vd_box50": 35.45,
+      "vd_rec": 35.06,
+      "vd_dis50": 35.18,
+      "pd_box50": 76.07,
+      "pd_rec": 68.28,
+      "vd_msk50": 29.69,
+      "pd_msk50": 72.25,
+      "inf_ms": 3.26,
+      "nms_calls": 0
+    },
+    {
+      "model_id": "yolo26n_merged",
+      "label": "UAV_BBox_yolo26n_merged",
+      "vd_box50": 57.37,
+      "vd_rec": 58.53,
+      "vd_dis50": 56.58,
+      "pd_box50": 87.21,
+      "pd_rec": 85.99,
+      "vd_msk50": null,
+      "pd_msk50": null,
+      "inf_ms": 2.66,
+      "nms_calls": 0
+    },
+    {
+      "model_id": "yolo26n_seg_uav",
+      "label": "UAV_Seg_yolo26n_seg_uav",
+      "vd_box50": 55.75,
+      "vd_rec": 53.46,
+      "vd_dis50": 55.05,
+      "pd_box50": 86.11,
+      "pd_rec": 84.48,
+      "vd_msk50": 42.44,
+      "pd_msk50": 83.44,
+      "inf_ms": 3.38,
+      "nms_calls": 0
+    }
+  ]
+}

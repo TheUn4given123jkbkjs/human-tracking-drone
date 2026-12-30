@@ -19,8 +19,9 @@ from src.config import (
     DEFAULT_IMGSZ,
     DEFAULT_IOU,
     DEFAULT_MODEL,
-    MODELS_DIR,
+    DetectorConfig,
     PROJECT_ROOT,
+    resolve_models_dir,
 )
 
 os.environ.setdefault("YOLO_CONFIG_DIR", str((PROJECT_ROOT / "Ultralytics").resolve()))
@@ -45,8 +46,11 @@ class UAVDetector:
         device: str = DEFAULT_DEVICE,
         use_fp16: bool = False,
         end2end: bool = DEFAULT_END2END,
+        models_dir: Optional[str | Path] = None,
     ):
-        self.model_name, self.model_path = self._resolve_model(model_path)
+        self._explicit_models_dir: Optional[str | Path] = models_dir
+        self.models_dir: Path = resolve_models_dir(models_dir)
+        self.model_name, self.model_path = self._resolve_model(model_path, models_dir=models_dir)
         self.conf_thresh = conf_thresh
         self.iou_thresh = iou_thresh
         self.imgsz = imgsz
@@ -60,6 +64,22 @@ class UAVDetector:
 
         self.model = self._load_model()
         self.person_classes: Optional[List[int]] = self._detect_person_classes()
+
+    @classmethod
+    def from_config(cls, cfg: DetectorConfig) -> "UAVDetector":
+        """Khởi tạo nhanh UAVDetector từ DetectorConfig đã kiểm chứng."""
+        if not isinstance(cfg, DetectorConfig):
+            raise TypeError(f"Expected DetectorConfig, got {type(cfg).__name__}")
+        return cls(
+            model_path=cfg.model,
+            conf_thresh=cfg.conf,
+            iou_thresh=cfg.iou,
+            imgsz=cfg.imgsz,
+            device=cfg.device,
+            use_fp16=cfg.use_fp16,
+            end2end=cfg.end2end,
+            models_dir=cfg.models_dir,
+        )
 
     @property
     def backend_label(self) -> str:
@@ -91,15 +111,17 @@ class UAVDetector:
         return True
 
     @staticmethod
-    def list_models() -> Dict[str, str]:
-        """Quét động thư mục models/ và trả về từ điển {tên_mô_hình: đường_dẫn_best_pt}."""
+    def list_models(models_dir: Optional[str | Path] = None) -> Dict[str, str]:
+        """Quét động thư mục models/ (an toàn theo CWD & UAVEYES_MODELS_DIR) trả về {tên: đường_dẫn_best_pt}."""
         available: Dict[str, str] = {}
-        roots = [MODELS_DIR]
-        abs_models = PROJECT_ROOT / MODELS_DIR
-        if abs_models != MODELS_DIR:
-            roots.append(abs_models)
+        primary = resolve_models_dir(models_dir)
+        roots: List[Path] = [primary]
+        if models_dir is None and not os.environ.get("UAVEYES_MODELS_DIR", "").strip():
+            project_models = (PROJECT_ROOT / "models").resolve()
+            if project_models not in roots:
+                roots.append(project_models)
         for root in roots:
-            if not root.exists():
+            if not root.is_dir():
                 continue
             for sub in sorted(root.iterdir()):
                 if sub.is_dir() and sub.name not in available:
@@ -108,26 +130,33 @@ class UAVDetector:
                         available[sub.name] = str(best_pt.resolve())
         return available
 
-    def _resolve_model(self, query: str) -> Tuple[str, str]:
+    def _resolve_model(
+        self, query: str, models_dir: Optional[str | Path] = None
+    ) -> Tuple[str, str]:
         """Phân giải tên thư mục mô hình trong models/ hoặc đường dẫn trực tiếp tới file .pt."""
         raw = str(query).strip()
-        p = Path(raw)
+        resolved_dir = resolve_models_dir(models_dir)
+        p = Path(raw).expanduser()
         if not p.is_file() and not p.is_absolute():
-            p_root = PROJECT_ROOT / raw
-            if p_root.is_file():
-                p = p_root
+            p_models = resolved_dir / raw
+            if p_models.is_file():
+                p = p_models
+            else:
+                p_root = PROJECT_ROOT / raw
+                if p_root.is_file():
+                    p = p_root
         if p.is_file() and p.suffix.lower() == ".pt":
             name = p.parent.parent.name if p.parent.name == "weights" else p.stem
             return name, str(p.resolve())
 
-        available = self.list_models()
+        available = self.list_models(models_dir=models_dir)
         if raw in available:
             return raw, available[raw]
 
         avail_list = "\n".join([f"  • {m}" for m in available.keys()])
         raise ValueError(
             f"\n[!] Tên mô hình không hợp lệ: '{raw}'.\n"
-            f"Vui lòng chỉ định đúng một trong các mô hình có sẵn trong 'models/':\n{avail_list}\n"
+            f"Vui lòng chỉ định đúng một trong các mô hình có sẵn trong '{resolved_dir}':\n{avail_list}\n"
             f"Hoặc truyền đường dẫn trực tiếp tới file trọng số .pt."
         )
 

@@ -1,0 +1,55 @@
+schema_version: "1.0"
+frozen_at: "2026-12-30"
+split_policy: "strict_sequence_level_zero_leakage"
+
+detector_val_domains:
+  - id: VD440
+    name: "VisDrone-DET-val (Human GT Box + Reference Mask)"
+    images: 440
+    note: "High-altitude small human targets; disjoint subset has 49 sequences / 419 images."
+  - id: PD773
+    name: "P-DESTRE Val (15 held-out sequences)"
+    images: 773
+    note: "Oblique UAV walkway sequences; strict sequence-level split."
+  - id: COCO5K
+    name: "COCO val2017 person subset"
+    images: 5000
+    note: "Eye-level & close-up full/half body polygons."
+  - id: SAR4
+    name: "Water/Flood SAR Val (AFO + SeaDronesSee held-out)"
+    images: 185
+    note: "Aerial maritime & flood search-and-rescue targets."
+  - id: ADV5
+    name: "Adverse Lighting / Night / Glare UAV Val"
+    images: 290
+    note: "Low-light, glare & FPV degradation conditions."
+
+tracking_benchmark_videos:
+  - id: "090216"
+    domain: "DJI G3 indoor close-up"
+    frames: 300
+    purpose: "Close-up mask & target-lock regression gate"
+  - id: "153603"
+    domain: "DJI G3 mid-range indoor/corridor"
+    frames: 250
+    purpose: "Mid-range occlusion & lock continuity regression gate"
+  - id: "170330"
+    domain: "DJI G3 outdoor oblique UAV"
+    frames: 250
+    purpose: "Outdoor motion & multi-person tracking regression gate"
+  - id: "215029"
+    domain: "Doorway exit & re-entry Re-ID"
+    frames: 250
+    purpose: "Border-exit vs re-entry anti-steal gate"
+  - id: "122135_f7500_9000"
+    domain: "Indoor multi-person uniform/border stress"
+    frames: 1500
+    purpose: "Mini-Attention & border-safe prototype ablation"
+  - id: "165655"
+    domain: "Raspberry Pi 5 imx708 stationary (~7 people)"
+    frames: 7031
+    purpose: "Long-duration crowd ID-inflation & Cold Archive stress"
+  - id: "170157"
+    domain: "Raspberry Pi 5 imx708 fast rotating camera (max 164.9 px/f)"
+    frames: 4143
+    purpose: "Pan-Aware border exit & fast-pan GMC stress"

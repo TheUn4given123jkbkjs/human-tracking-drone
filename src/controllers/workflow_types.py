@@ -6,16 +6,17 @@ Tuyệt đối 0 phụ thuộc `http.server`, `webbrowser`, `matplotlib` hay `sr
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from src.config import (
-    DEFAULT_MODEL,
-    DEFAULT_REID_ARCH,
-    DEFAULT_TRACKER,
-    PROJECT_ROOT,
+    DEFAULT_CONF, DEFAULT_DEVICE, DEFAULT_END2END, DEFAULT_IMGSZ, DEFAULT_IOU,
+    DEFAULT_MAX_PROTOTYPES, DEFAULT_MODEL, DEFAULT_REID_ARCH, DEFAULT_TRACKER,
+    PROJECT_ROOT, PipelineConfig,
 )
 from src.models.c2 import BaseDroneLink, DroneFlightState
 
@@ -101,6 +102,8 @@ class WorkflowConfig:
     use_memory: bool = True
     reid_backend: str = "hybrid"
     reid_arch: str = DEFAULT_REID_ARCH
+    attention_mode: str = "mini_attn"
+    max_prototypes: int = DEFAULT_MAX_PROTOTYPES
     use_fp16: bool = True
     record: bool = False
     record_path: Optional[str] = None
@@ -108,6 +111,112 @@ class WorkflowConfig:
     pace_file_fps: bool = False
     max_frames: Optional[int] = None
     edge_ram_budget_mb: float = 4096.0
+    conf: float = DEFAULT_CONF
+    iou: float = DEFAULT_IOU
+    imgsz: int = DEFAULT_IMGSZ
+    device: str = DEFAULT_DEVICE
+    end2end: bool = DEFAULT_END2END
+    models_dir: Optional[str] = None
+    configs_dir: Optional[str] = None
+    max_lost_sec: Optional[float] = None
+    locked_lost_sec: Optional[float] = None
+    reid_update_interval: Optional[int] = None
+    use_stabilizer: bool = True
+    min_cutoff: float = 1.2
+    beta: float = 0.012
+    max_hold_sec: float = 0.25
+    occluded_hold_sec: float = 0.45
+    locked_hold_sec: float = 0.50
+    hold_drift_frames: int = 2
+    include_masks: bool = False
+    default_fps: float = 30.0
+
+    @classmethod
+    def from_pipeline_config(cls, cfg: PipelineConfig, **overrides: Any) -> "WorkflowConfig":
+        """Ánh xạ `PipelineConfig` sang `WorkflowConfig` giữ nguyên hành vi Pha 9."""
+        if not isinstance(cfg, PipelineConfig):
+            raise TypeError(f"Expected PipelineConfig, got {type(cfg).__name__}")
+        d, r, s = cfg.detector, cfg.reid, cfg.stabilizer
+        kwargs: Dict[str, Any] = {
+            "source_type": "file" if overrides.get("source") else "push", "source": "",
+            "model": d.model, "conf": float(d.conf), "iou": float(d.iou), "imgsz": int(d.imgsz),
+            "device": str(d.device), "use_fp16": bool(d.use_fp16), "end2end": bool(d.end2end),
+            "models_dir": None if d.models_dir is None else str(d.models_dir),
+            "configs_dir": None if cfg.configs_dir is None else str(cfg.configs_dir),
+            "tracker": str(cfg.tracker), "use_memory": bool(r.enabled),
+            "reid_backend": str(r.backend), "reid_arch": str(r.arch),
+            "attention_mode": str(r.attention_mode), "max_prototypes": int(r.max_prototypes),
+            "max_lost_sec": float(r.max_lost_sec), "locked_lost_sec": float(r.locked_lost_sec),
+            "reid_update_interval": int(r.update_interval), "use_stabilizer": bool(s.enabled),
+            "min_cutoff": float(s.min_cutoff), "beta": float(s.beta),
+            "max_hold_sec": float(s.max_hold_sec), "occluded_hold_sec": float(s.occluded_hold_sec),
+            "locked_hold_sec": float(s.locked_hold_sec), "hold_drift_frames": int(s.hold_drift_frames),
+            "edge_ram_budget_mb": float(cfg.ram_budget_mb), "include_masks": bool(cfg.include_masks),
+        }
+        kwargs.update(overrides)
+        return cls(**kwargs)
+
+
+def validate_bgr_frame(frame: Any) -> np.ndarray:
+    """Kiểm tra đầu vào khung hình BGR (`np.ndarray`, `H x W x 3`, `H >= 4`, `W >= 4`)."""
+    if not isinstance(frame, np.ndarray):
+        raise ValueError(f"frame phải là numpy.ndarray BGR (H, W, 3), nhận: {type(frame).__name__}")
+    if frame.ndim != 3 or frame.shape[2] != 3:
+        raise ValueError(f"frame phải có shape (H, W, 3) ảnh BGR, nhận: {frame.shape}")
+    if frame.shape[0] < 4 or frame.shape[1] < 4:
+        raise ValueError(f"Kích thước khung hình quá nhỏ ({frame.shape[1]}x{frame.shape[0]}), tối thiểu 4x4")
+    return frame
+
+
+def resolve_push_step_clock(
+    prev_ts: Optional[float], default_fps: float = 30.0,
+    explicit_dt: Optional[float] = None, explicit_ts: Optional[float] = None,
+) -> Tuple[float, float]:
+    """Tính `(frame_ts, step_dt)` an toàn cho chế độ push-frame (`receiver is None`)."""
+    fallback_dt = 1.0 / max(1.0, float(default_fps))
+    now_ts = float(explicit_ts) if (explicit_ts is not None and math.isfinite(float(explicit_ts))) else time.perf_counter()
+    if explicit_dt is not None:
+        raw_dt = float(explicit_dt)
+        step_dt = max(1.0 / 240.0, min(1.0, raw_dt)) if (math.isfinite(raw_dt) and raw_dt > 0.0) else fallback_dt
+    elif prev_ts is not None:
+        delta = now_ts - prev_ts
+        step_dt = max(1.0 / 240.0, min(1.0, delta)) if (math.isfinite(delta) and delta > 0.0) else fallback_dt
+    else:
+        step_dt = fallback_dt
+    return now_ts, step_dt
+
+
+def resolve_pull_step_clock(
+    receiver: Any, prev_ts: Optional[float], lost_start: Optional[float],
+    explicit_dt: Optional[float] = None, explicit_ts: Optional[float] = None,
+) -> Tuple[float, float, bool]:
+    """Tính `(frame_ts, step_dt, reset_gmc)` cho chế độ pull-stream (`receiver is not None`)."""
+    reset_gmc = bool(lost_start is not None and (time.perf_counter() - lost_start) > 0.5)
+    eff_prev = None if reset_gmc else prev_ts
+    frame_ts = float(explicit_ts) if (explicit_ts is not None and math.isfinite(float(explicit_ts))) else time.perf_counter()
+    if explicit_dt is not None and math.isfinite(float(explicit_dt)) and float(explicit_dt) > 0.0:
+        step_dt = max(1.0 / 240.0, min(1.0, float(explicit_dt)))
+    elif receiver.is_live and eff_prev is not None:
+        step_dt = max(1.0 / 120.0, min(0.25, frame_ts - eff_prev))
+    else:
+        step_dt = 1.0 / max(1.0, receiver.fps or 30.0)
+    return frame_ts, step_dt, reset_gmc
+
+
+def build_tracker_kwargs(cfg: WorkflowConfig, detector: Any) -> Dict[str, Any]:
+    """Tạo từ điển tham số khởi tạo `UAVTracker` bảo toàn mặc định Pha 9 khi trường tùy chọn là `None`."""
+    kw: Dict[str, Any] = {
+        "detector": detector, "tracker_type": cfg.tracker, "use_memory": bool(cfg.use_memory),
+        "reid_backend": str(cfg.reid_backend or "hybrid"), "reid_arch": cfg.reid_arch or DEFAULT_REID_ARCH,
+        "attention_mode": str(cfg.attention_mode or "mini_attn"), "max_history": int(cfg.max_prototypes),
+        "configs_dir": cfg.configs_dir, "models_dir": cfg.models_dir,
+        "feature_update_interval": cfg.reid_update_interval,
+    }
+    if cfg.max_lost_sec is not None:
+        kw["max_lost_sec"] = float(cfg.max_lost_sec)
+    if cfg.locked_lost_sec is not None:
+        kw["locked_lost_sec"] = float(cfg.locked_lost_sec)
+    return kw
 
 
 @dataclass
@@ -301,3 +410,23 @@ def record_step_telemetry(
         if "edge_resources" not in str(exc):
             raise
         sink.record_frame(step.frame_idx, step.raw_detections, step.stabilized, status_meta, **kwargs)
+
+
+def build_signal_loss_step(
+    frame_idx: int,
+    base_img: Optional[np.ndarray],
+    g3_status: str,
+    elapsed_lost: float,
+    unique_total: int,
+    reid_total: int,
+    record_path: Optional[str],
+    recording: bool,
+) -> TrackingStepResult:
+    """Dựng `TrackingStepResult` trạng thái tạm giữ khi nguồn live mất khung hình."""
+    pub_state, reason = classify_signal_loss_state(base_img is not None, g3_status, elapsed_lost)
+    return TrackingStepResult(
+        frame_idx=frame_idx, timestamp=time.perf_counter(), step_dt=0.06, state=pub_state,
+        frame=base_img, rendered_frame=base_img, unique_total=unique_total, reid_total=reid_total,
+        hold_elapsed_sec=elapsed_lost, hold_reason=reason, receiver_status=g3_status,
+        record_path=record_path, recording=recording,
+    )

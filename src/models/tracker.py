@@ -6,21 +6,20 @@ kết hợp chia sẻ GMC song song, cắt ROI mask trực tiếp trên GPU và 
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
 from src.config import (
-    DEFAULT_ADAPTIVE_EXTRACTION,
-    DEFAULT_LOCKED_LOST_SEC,
-    DEFAULT_MAX_LOST_FRAMES,
-    DEFAULT_MAX_LOST_SEC,
-    DEFAULT_REID_BACKEND,
-    DEFAULT_TRACKER,
-    TRACKER_REGISTRY,
+    DEFAULT_ADAPTIVE_EXTRACTION, DEFAULT_LOCKED_LOST_SEC, DEFAULT_MAX_LOST_FRAMES,
+    DEFAULT_MAX_LOST_SEC, DEFAULT_MAX_PROTOTYPES, DEFAULT_REID_BACKEND, DEFAULT_TRACKER,
+    resolve_reid_weights, resolve_tracker_config,
 )
 from src.models.detector import UAVDetector
 from src.models.geometry import cxcywh_to_xyxy
+from src.models.reid.features import AppearanceFeatureExtractor
 from src.models.reid.memory_bank import AppearanceMemoryBank
 from src.models.stabilizer.gmc import SharedGMCAdapter as _SharedGMCAdapter
 
@@ -87,26 +86,29 @@ class UAVTracker:
         reid_arch: Optional[str] = None,
         naive_rgb_black_mask: bool = False,
         botsort_with_reid: bool = False,
+        configs_dir: Optional[str | Path] = None,
+        models_dir: Optional[str | Path] = None,
+        attention_mode: str = "mini_attn",
+        max_history: int = DEFAULT_MAX_PROTOTYPES,
     ):
         self.detector = detector
-        self.tracker_type = tracker_type.lower()
-        if self.tracker_type not in TRACKER_REGISTRY:
-            raise ValueError(f"[!] Thuật toán '{tracker_type}' không hỗ trợ. Lựa chọn: {list(TRACKER_REGISTRY.keys())}")
-
-        self.tracker_cfg = TRACKER_REGISTRY[self.tracker_type]
-        self.use_memory = use_memory
-        self.reid_backend = reid_backend
-        self.reid_arch = reid_arch
+        self.tracker_type = str(tracker_type).strip().lower()
+        self.tracker_cfg = resolve_tracker_config(self.tracker_type, configs_dir=configs_dir)
+        self.use_memory, self.reid_backend, self.reid_arch = use_memory, reid_backend, reid_arch
         self.botsort_with_reid = bool(botsort_with_reid)
-        self.frame_idx = 0
-        self.baseline_id_map: Dict[int, int] = {}
-        self.next_baseline_id: int = 1
+        self.frame_idx, self.baseline_id_map, self.next_baseline_id = 0, {}, 1
         self._gmc_adapter = _SharedGMCAdapter()
         self._botsort_encoder: Optional[_OSNetBoTSORTEncoder] = None
         self._botsort_hooked: bool = False
 
         if self.use_memory:
+            eff_models = models_dir if models_dir is not None else getattr(detector, "_explicit_models_dir", None)
+            custom_ext, resolved_arch = self._build_custom_extractor(
+                reid_backend, reid_arch, naive_rgb_black_mask, eff_models
+            )
+            self.reid_arch = resolved_arch
             self.memory_bank: Optional[AppearanceMemoryBank] = AppearanceMemoryBank(
+                feature_extractor=custom_ext,
                 similarity_thresh=similarity_thresh,
                 partial_sim_thresh=partial_sim_thresh,
                 max_lost_frames=max_lost_frames,
@@ -117,8 +119,10 @@ class UAVTracker:
                 adaptive_extraction=adaptive_extraction,
                 feature_update_interval=feature_update_interval,
                 reid_backend=reid_backend,
-                reid_arch=reid_arch,
+                reid_arch=resolved_arch,
                 naive_rgb_black_mask=naive_rgb_black_mask,
+                max_history=int(max_history),
+                attention_mode=str(attention_mode),
             )
             self._botsort_encoder = _OSNetBoTSORTEncoder(self.memory_bank.extractor)
             print(
@@ -128,6 +132,29 @@ class UAVTracker:
         else:
             self.memory_bank = None
             print(f"[*] [UAVTracker] Khởi tạo thuật toán: {self.tracker_type.upper()} ({self.tracker_cfg}) [MEMORY OFF]")
+
+    @staticmethod
+    def _build_custom_extractor(
+        reid_backend: str,
+        reid_arch: Optional[str],
+        naive_rgb_black_mask: bool,
+        models_dir: Optional[str | Path],
+    ) -> Tuple[Optional[AppearanceFeatureExtractor], Optional[str]]:
+        """Tạo AppearanceFeatureExtractor dùng trọng số từ models_dir / UAVEYES_MODELS_DIR nếu được đặt."""
+        has_custom = (
+            (models_dir is not None and str(models_dir).strip() != "")
+            or bool(os.environ.get("UAVEYES_MODELS_DIR", "").strip())
+        )
+        if not has_custom:
+            return None, reid_arch
+        resolved_arch, weights_path = resolve_reid_weights(arch=reid_arch, models_dir=models_dir)
+        ext = AppearanceFeatureExtractor(
+            backend=reid_backend,
+            reid_weights=weights_path,
+            reid_arch=resolved_arch,
+            naive_rgb_black_mask=naive_rgb_black_mask,
+        )
+        return ext, resolved_arch
 
     def _ensure_botsort_hooks(self, frame: Optional[np.ndarray] = None) -> None:
         """Tiêm SharedGMCAdapter & OSNetBoTSORTEncoder vào thực thể BOTSORT của Ultralytics."""
@@ -189,14 +216,8 @@ class UAVTracker:
             mx2 = max(mx1 + 1, min(mw, int(round(float(box[2]) * gain + pad_x))))
             my2 = max(my1 + 1, min(mh, int(round(float(box[3]) * gain + pad_y))))
             coords.append((mx1, my1, mx2, my2))
-            if mx1 < ux1:
-                ux1 = mx1
-            if my1 < uy1:
-                uy1 = my1
-            if mx2 > ux2:
-                ux2 = mx2
-            if my2 > uy2:
-                uy2 = my2
+            ux1, uy1 = min(ux1, mx1), min(uy1, my1)
+            ux2, uy2 = max(ux2, mx2), max(uy2, my2)
 
         m_union = m_data[:, uy1:uy2, ux1:ux2]
         m_np = m_union.detach().cpu().numpy() if isinstance(m_union, torch.Tensor) else np.asarray(m_union)

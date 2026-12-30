@@ -1,0 +1,5 @@
+exp_id,model_id,label,vd_box50,pd_box50,coco_box50,sar4_box50,adv5_box50,mean_box50,vd_msk50,pd_msk50,coco_msk50,sar4_msk50,adv5_msk50,mean_msk50,inf_ms,nms_calls
+20261218_seg_uav_v2_4way,yolo26n_seg,COCO_yolo26n_seg,35.5,76.08,74.87,4.08,57.22,49.55,29.66,72.23,72.72,4.17,52.57,46.27,1.4,0
+20261218_seg_uav_v2_4way,yolo26n_merged,UAV_BBox_yolo26n_merged,57.38,87.21,14.39,6.94,22.55,37.69,,,,,,,0.96,0
+20261218_seg_uav_v2_4way,yolo26n_seg_uav,UAV_Seg_v1_yolo26n,55.76,86.1,15.3,8.88,27.13,38.63,42.46,83.42,14.61,11.17,27.19,35.77,1.39,0
+20261218_seg_uav_v2_4way,yolo26n_seg_uav_v2,UAV_Seg_v2_yolo26n,49.31,86.44,64.15,34.55,61.46,59.18,39.43,83.89,62.52,30.43,58.8,55.01,1.37,0

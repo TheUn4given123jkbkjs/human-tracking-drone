@@ -1,0 +1,99 @@
+{
+  "schema_version": "1.0",
+  "frozen_at": "2026-12-30",
+  "git_anchor_commit": "d8ae599",
+  "default_detector": "yolo26n_seg_uav_v2",
+  "default_reid": "osnet_ain_x1_0",
+  "models": {
+    "yolo26n_seg_uav_v2": {
+      "path": "models/yolo26n_seg_uav_v2/weights/best.pt",
+      "bytes": 6633613,
+      "sha256": "b5bcdde52d7683fc458afc756a6390a031fb2cc1d6c1d7ae566c479cf545277c",
+      "format": "pt",
+      "task": "segment",
+      "end2end_nms_free": true,
+      "params": 3082751,
+      "role": "default_multidomain_fpv"
+    },
+    "yolo26n_seg_uav": {
+      "path": "models/yolo26n_seg_uav/weights/best.pt",
+      "bytes": 6636413,
+      "sha256": "8e31a1fe3898bd7cadf0a53403fd5c6795bd41a0b4574421f0b9816c70fd53c1",
+      "format": "pt",
+      "task": "segment",
+      "end2end_nms_free": true,
+      "params": 3082751,
+      "role": "specialist_high_altitude_uav_v1"
+    },
+    "yolo26n_seg": {
+      "path": "models/yolo26n_seg/weights/best.pt",
+      "bytes": 6719965,
+      "sha256": "361fbfabab285c3237700b6bb91d7ecfa602cd945fffda8dbe1242829b71e73f",
+      "format": "pt",
+      "task": "segment",
+      "end2end_nms_free": true,
+      "params": 3082751,
+      "role": "baseline_coco_seg"
+    },
+    "yolo26n_merged": {
+      "path": "models/yolo26n_merged/weights/best.pt",
+      "bytes": 5432709,
+      "sha256": "14fb96982e249930d375dfe5297df907e9a55c9f8b0fa1403f5ef0ab882e3346",
+      "format": "pt",
+      "task": "detect",
+      "end2end_nms_free": true,
+      "params": 2533886,
+      "role": "baseline_uav_bbox_merged"
+    },
+    "yolo26n_coco": {
+      "path": "models/yolo26n_coco/weights/best.pt",
+      "bytes": 5544453,
+      "sha256": "9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef",
+      "format": "pt",
+      "task": "detect",
+      "end2end_nms_free": true,
+      "params": 2533886,
+      "role": "baseline_coco_bbox"
+    },
+    "yolo26n_visdrone": {
+      "path": "models/yolo26n_visdrone/weights/best.pt",
+      "bytes": 5428613,
+      "sha256": "3e5d507f3610fb34fb92af9f83e72ffd53a76a1beb57334da9335ed23a7bc40d",
+      "format": "pt",
+      "task": "detect",
+      "end2end_nms_free": true,
+      "params": 2533886,
+      "role": "baseline_visdrone_only"
+    },
+    "yolo26s_merged": {
+      "path": "models/yolo26s_merged/weights/best.pt",
+      "bytes": 20292485,
+      "sha256": "9074233545b8cfcb92b91ddf437d8a9f7f3c37dd10907ad379361380752d726c",
+      "format": "pt",
+      "task": "detect",
+      "end2end_nms_free": true,
+      "params": 9465567,
+      "role": "ablation_scale_small_bbox"
+    },
+    "osnet_ain_x1_0": {
+      "path": "models/reid/osnet_ain_x1_0_msmt17.pth",
+      "bytes": 17293009,
+      "sha256": "8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f",
+      "format": "pth",
+      "task": "reid",
+      "end2end_nms_free": true,
+      "params": 2200000,
+      "role": "default_reid_backbone"
+    },
+    "osnet_x0_25": {
+      "path": "models/reid/osnet_x0_25_msmt17.pth",
+      "bytes": 3057863,
+      "sha256": "6f57607fed9f502b9efed546108132ee715df5a5b6e6932c6269bacb47f59f99",
+      "format": "pth",
+      "task": "reid",
+      "end2end_nms_free": true,
+      "params": 200000,
+      "role": "lightweight_reid_ablation"
+    }
+  }
+}

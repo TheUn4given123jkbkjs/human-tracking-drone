@@ -18,11 +18,6 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
-    import numpy as np  # noqa: F401
-except Exception:
-    np = None  # type: ignore[assignment]
-
-try:
     import torch
 except Exception:
     torch = None  # type: ignore[assignment]

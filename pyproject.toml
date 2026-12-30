@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uaveyes"
+version = "1.0.0"
+description = "Headless UAV human detection, NMS-free segmentation, multi-target Re-ID, and target-lock tracking SDK (YOLO26n-seg + BoT-SORT + Mini-Attention)."
+readme = "docs/SDK_GUIDE.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "opencv-python>=4.8",
+    "scipy>=1.10",
+    "pyyaml>=6.0",
+    "torch>=2.0",
+    "ultralytics>=8.3",
+]
+
+[project.optional-dependencies]
+web = [
+    "av>=12.0",
+    "matplotlib>=3.7",
+]
+onnx = [
+    "onnxruntime>=1.18",
+]
+dev = [
+    "pytest>=8.0",
+]
+all = [
+    "uaveyes[web,onnx,dev]",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["uaveyes*", "src*"]
+exclude = ["tests*", "scripts*", "local*", "outputs*", "benchmarks*"]

@@ -1,0 +1,15 @@
+exp_id,git_commit,video,model,frames,unique_ids,lock_pct,reid_ok,fps,memory_bank_kb,nms_calls
+20261230_phase8_bee4e39,bee4e39,122135_f7500_9000,yolo26n_seg_uav_v2,1500,12,,14,44.7,,0
+20261230_phase8_bee4e39,bee4e39,122135_f7500_9000,yolo26n_seg,1500,17,,13,42.0,,0
+20261230_phase8_bee4e39,bee4e39,090216,yolo26n_seg_uav_v2,300,3,100.0,0,51.7,,0
+20261230_phase8_bee4e39,bee4e39,153603,yolo26n_seg_uav_v2,250,3,100.0,2,45.0,,0
+20261230_phase8_bee4e39,bee4e39,170330,yolo26n_seg_uav_v2,250,8,89.2,4,46.0,,0
+20261230_phase8_bee4e39,bee4e39,215029,yolo26n_seg_uav_v2,250,4,87.2,2,53.2,,0
+20261230_phase8_bee4e39,bee4e39,165655,yolo26n_seg_uav_v2,7030,18,,21,27.7,,0
+20261230_phase8_bee4e39,bee4e39,170157,yolo26n_seg_uav_v2,4142,18,,15,30.4,,0
+20261230_phase9_d8ae599,d8ae599,090216,yolo26n_seg_uav_v2,300,3,100.0,,39.2,51.4,0
+20261230_phase9_d8ae599,d8ae599,153603,yolo26n_seg_uav_v2,250,3,100.0,,42.9,129.3,0
+20261230_phase9_d8ae599,d8ae599,170330,yolo26n_seg_uav_v2,250,9,86.4,,46.8,154.3,0
+20261230_phase9_d8ae599,d8ae599,215029,yolo26n_seg_uav_v2,250,4,87.2,,52.0,63.3,0
+20261230_phase9_d8ae599,d8ae599,165655,yolo26n_seg_uav_v2,7031,13,,25,49.4,217.91,0
+20261230_phase9_d8ae599,d8ae599,170157,yolo26n_seg_uav_v2,4143,17,,23,43.0,345.93,0
