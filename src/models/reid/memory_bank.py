@@ -130,7 +130,7 @@ class AppearanceMemoryBank:
         self._lost_pool_dirty: bool = False
         self._last_lost_keys: Tuple[int, ...] = ()
         self.consolidator = OnlineIdentityConsolidator()
-        self._last_frame_diag: float = 1469.0
+        self._last_frame_diag, self.last_pan_mag = 1469.0, 0.0
 
         self.locked_target_id: Optional[int] = None
         self._lock_anchor_protos: List[np.ndarray] = []
@@ -256,7 +256,7 @@ class AppearanceMemoryBank:
                 else 0.0
             )
             p_ev = track.update(
-                feat_gallery, c["bbox"], frame_idx, allow_feature_update=c["is_clean"],
+                feat_gallery, c["bbox"], frame_idx, allow_feature_update=bool(c["is_clean"] and self.last_pan_mag <= 25.0),
                 slicing_mode=c["extract_mode"], other_active_max_sim=other_sim,
                 inter_margin=self.proto_inter_margin, quality_score=c["q_score"],
                 is_border_clipped=c["is_border_clipped"], conf=c["conf"],
@@ -294,7 +294,7 @@ class AppearanceMemoryBank:
             if cid < 0 and (has_clean_proto or track.hits >= 15):
                 return promote_provisional_to_canonical(self, cid, frame_idx, cand["raw_id"], frame_events, None, current_ids)
             return cid
-        has_waiting = bool(self.lost_tracks) or any(d > 0 for d in self.dormant_tracks)
+        has_waiting = bool(self.lost_tracks) or any(d > 0 for d in self.dormant_tracks) or bool(self.consolidator.cold_archive)
         if track.is_locked or not has_waiting:
             track.tentative_reid_active = False
             track.tentative_clean_feats.clear()
@@ -307,6 +307,8 @@ class AppearanceMemoryBank:
             track.tentative_clean_feats.append((feat_gallery.copy(), cand["q_score"]))
             has_clean_proto = True
         if track.tentative_age_frames >= max(36, self.tentative_max_frames * 4):
+            if cid < 0 and (fc_id := self.consolidator.try_final_chance_reid(self, det_idx, cid, track, cand, feat_gallery, frame_idx, self._last_frame_diag, current_ids, frame_events)) is not None:
+                return fc_id
             track.tentative_reid_active = False
             track.tentative_clean_feats.clear()
             if cid < 0 and (has_clean_proto or track.hits >= 15):
@@ -343,7 +345,7 @@ class AppearanceMemoryBank:
                 else 0.0
             )
             p_ev = dtr.update(
-                f_upd, cand["bbox"], frame_idx, allow_feature_update=cand["is_clean"],
+                f_upd, cand["bbox"], frame_idx, allow_feature_update=bool(cand["is_clean"] and self.last_pan_mag <= 25.0),
                 slicing_mode=dtr.slicing_mode, other_active_max_sim=other_sim,
                 inter_margin=self.proto_inter_margin, quality_score=cand["q_score"],
                 is_border_clipped=cand["is_border_clipped"], conf=cand["conf"],
@@ -368,10 +370,10 @@ class AppearanceMemoryBank:
         frame_idx: int,
         raw_detections: List[Dict[str, Any]],
         dt: Optional[float] = None,
-        precomputed_feats: Optional[Dict[Tuple[int, int, int, int], np.ndarray]] = None,
+        precomputed_feats: Optional[Dict[Tuple[int, int, int, int], np.ndarray]] = None, pan_mag: float = 0.0,
     ) -> List[Dict[str, Any]]:
         with self._lock:
-            return self._process_frame_locked(frame, frame_idx, raw_detections, dt=dt, precomputed_feats=precomputed_feats)
+            return self._process_frame_locked(frame, frame_idx, raw_detections, dt=dt, precomputed_feats=precomputed_feats, pan_mag=pan_mag)
 
     def _process_frame_locked(
         self,
@@ -379,10 +381,11 @@ class AppearanceMemoryBank:
         frame_idx: int,
         raw_detections: List[Dict[str, Any]],
         dt: Optional[float] = None,
-        precomputed_feats: Optional[Dict[Tuple[int, int, int, int], np.ndarray]] = None,
+        precomputed_feats: Optional[Dict[Tuple[int, int, int, int], np.ndarray]] = None, pan_mag: float = 0.0,
     ) -> List[Dict[str, Any]]:
         """Chu trình xử lý 7 pha tinh gọn trên từng khung hình (~35 dòng)."""
         t0 = time.perf_counter()
+        self.last_pan_mag = float(pan_mag)
         step_dt = float(dt) if (dt is not None and dt > 0.0) else (1.0 / self.assumed_fps)
         h_img, w_img = frame.shape[:2]
         frame_diag = float(math.hypot(w_img, h_img))
@@ -475,6 +478,7 @@ class AppearanceMemoryBank:
                 "active_tracks_count": sum(1 for k in self.active_tracks if k > 0),
                 "dormant_tracks_count": len(self.dormant_tracks),
                 "lost_tracks_count": len(self.lost_tracks),
+                "cold_archive_count": len(self.consolidator.cold_archive), "total_cold_recoveries": self.consolidator.total_cold_recoveries,
                 "total_prototypes": total_protos,
                 "unique_canonical_ids": max(0, self.next_canonical_id - 1),
                 "consolidated_unique_people": self.consolidated_unique_people,

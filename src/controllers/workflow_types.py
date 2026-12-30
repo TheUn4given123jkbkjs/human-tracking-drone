@@ -22,11 +22,72 @@ from src.models.c2 import BaseDroneLink, DroneFlightState
 DATA_DIR = PROJECT_ROOT / "data"
 
 
+def classify_signal_loss_state(
+    has_last_frame: bool, g3_status: str, elapsed_lost: float
+) -> Tuple[str, str]:
+    """Phân loại `(pub_state, hold_reason)` khi nguồn live tạm mất khung hình."""
+    if not has_last_frame:
+        pub = g3_status if g3_status in ("minimized", "missing", "closed") else "waiting"
+        return pub, "WAITING_SIGNAL"
+    if elapsed_lost < 1.5 and g3_status not in ("minimized", "closed", "missing"):
+        return "live", ""
+    if g3_status == "minimized":
+        return "minimized", "G3 MINIMIZED"
+    if g3_status in ("closed", "missing"):
+        return "hold", "G3 RECONNECTING..."
+    return "hold", "SIGNAL HOLD - RECONNECTING"
+
+
 def list_sample_videos() -> List[str]:
     """Liệt kê tự động các video mẫu trong `data/`."""
     if not DATA_DIR.exists():
         return []
     return [f"data/{p.name}" for p in sorted(DATA_DIR.glob("*.mp4"))]
+
+
+def normalize_workflow_source(config: "WorkflowConfig") -> Tuple[str, str]:
+    """Chuẩn hóa `(source_type, source)` cho `TrackingWorkflow` (file/camera/g3/rtsp)."""
+    st = str(config.source_type or "file").strip().lower()
+    src = str(config.source or "").strip()
+    if st == "g3":
+        src = "g3"
+    elif st == "camera" and not src:
+        src = "0"
+    elif st == "file":
+        if not src:
+            vids = list_sample_videos()
+            src = vids[0] if vids else "data/gettyimages-2281108543-640_adpp.mp4"
+        if not Path(src).is_absolute():
+            src = str((PROJECT_ROOT / src).resolve())
+    config.source_type, config.source = st, src
+    return st, src
+
+
+def collect_stabilized_meta(
+    stabilized: List[Dict[str, Any]],
+    mask_by_tid: Dict[int, Any],
+    locked_id: Optional[int],
+    unique_ids: set,
+) -> Tuple[List[Dict[str, Any]], List[int], List[Tuple[float, float, float, float]], Optional[Tuple[int, int, int, int]]]:
+    """Tổng hợp metadata hộp đã ổn định, danh sách foreground cho GMC và hộp mục tiêu đang khóa."""
+    detections_meta: List[Dict[str, Any]] = []
+    active_ids: List[int] = []
+    fg_boxes: List[Tuple[float, float, float, float]] = []
+    locked_bbox: Optional[Tuple[int, int, int, int]] = None
+    for sd in stabilized:
+        tid = int(sd["track_id"])
+        if locked_id is not None and tid == locked_id and tid in mask_by_tid:
+            sd["mask"] = mask_by_tid[tid]
+        b = tuple(int(round(v)) for v in sd["bbox"])
+        detections_meta.append({"track_id": tid, "bbox": b, "conf": float(sd["conf"])})
+        if not sd.get("is_forward_fill", False):
+            fg_boxes.append(tuple(float(v) for v in sd["bbox"]))
+        active_ids.append(tid)
+        if tid > 0:
+            unique_ids.add(tid)
+        if locked_id is not None and tid == locked_id:
+            locked_bbox = b  # type: ignore[assignment]
+    return detections_meta, active_ids, fg_boxes, locked_bbox
 
 
 @dataclass
@@ -46,6 +107,7 @@ class WorkflowConfig:
     loop_file: bool = False
     pace_file_fps: bool = False
     max_frames: Optional[int] = None
+    edge_ram_budget_mb: float = 4096.0
 
 
 @dataclass
@@ -81,6 +143,7 @@ class TrackingStepResult:
     receiver_status: str = "live"
     record_path: Optional[str] = None
     recording: bool = False
+    edge_resources: Optional[Dict[str, Any]] = None
 
 
 def find_target_in_detections(
@@ -190,8 +253,9 @@ def record_step_telemetry(
     cam_resp: float,
     proto_cache: Dict[str, Any],
     h264_queue_size: int,
+    edge_resources: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Đẩy dữ liệu telemetry 7 tầng sang `BBoxTelemetryStore` (có cache snapshot Prototype mỗi 5f)."""
+    """Đẩy dữ liệu telemetry 8 tầng sang `BBoxTelemetryStore` (có cache snapshot Prototype mỗi 5f)."""
     if sink is None or step.frame is None:
         return
     mem_evs = getattr(res, "memory_events", None)
@@ -201,32 +265,39 @@ def record_step_telemetry(
             proto_cache["snap"] = snap
             proto_cache["total"] = sum(v.get("count", 0) for v in snap.values()) if isinstance(snap, dict) else 0
     tm = step.timings
-    sink.record_frame(
-        step.frame_idx,
-        step.raw_detections,
-        step.stabilized,
-        {
-            "state": "live", "model": step.model_name, "source_type": source_type,
-            "fps": round(step.fps, 1), "ai_fps": round(step.ai_fps, 1), "source_fps": round(step.source_fps, 1),
-            "locked_id": step.locked_id, "frame_w": step.frame.shape[1], "frame_h": step.frame.shape[0],
-            "record_path": step.record_path,
-        },
-        layer_metrics={
-            "step_dt_ms": step.step_dt * 1000.0, "ai_work_ms": tm.get("ai_work_ms", 0.0),
-            "ai_fps": step.ai_fps, "source_fps": step.source_fps,
-            "cam_dx": cam_dx, "cam_dy": cam_dy, "pan_mag": float(np.hypot(cam_dx, cam_dy)), "pan_resp": cam_resp,
-            "gme_ms": tm.get("gme_ms", 0.0), "inf_ms": tm.get("inf_ms", 0.0), "post_ms": tm.get("post_ms", 0.0),
-            "track_ms": tm.get("track_ms", 0.0), "reid_ms": tm.get("reid_ms", 0.0),
-            "stab_ms": tm.get("stab_ms", 0.0), "encode_ms": tm.get("encode_ms", 0.0),
-            "mem_active": len(mb.active_tracks) if mb is not None else len(step.raw_detections),
-            "mem_dormant": len(getattr(mb, "dormant_tracks", {})) if mb is not None else 0,
-            "mem_lost": len(mb.lost_tracks) if mb is not None else 0,
-            "consolidated_people": int(getattr(mb, "consolidated_unique_people", len(step.raw_detections))) if mb is not None else 0,
-            "proto_total": int(proto_cache.get("total", 0)),
-            "ema_locked_this": int(getattr(mb, "ema_locked_this_frame", 0)) if mb is not None else 0,
-            "reid_total": step.reid_total, "fsm_state": step.fsm_state, "center_offset": step.center_offset,
-            "h264_q": h264_queue_size, "recording": step.recording,
-        },
-        layer4_events=mem_evs,
-        prototype_bank=proto_cache.get("snap"),
-    )
+    status_meta = {
+        "state": "live", "model": step.model_name, "source_type": source_type,
+        "fps": round(step.fps, 1), "ai_fps": round(step.ai_fps, 1), "source_fps": round(step.source_fps, 1),
+        "locked_id": step.locked_id, "frame_w": step.frame.shape[1], "frame_h": step.frame.shape[0],
+        "record_path": step.record_path,
+    }
+    layer_metrics = {
+        "step_dt_ms": step.step_dt * 1000.0, "ai_work_ms": tm.get("ai_work_ms", 0.0),
+        "ai_fps": step.ai_fps, "source_fps": step.source_fps,
+        "cam_dx": cam_dx, "cam_dy": cam_dy, "pan_mag": float(np.hypot(cam_dx, cam_dy)), "pan_resp": cam_resp,
+        "gme_ms": tm.get("gme_ms", 0.0), "inf_ms": tm.get("inf_ms", 0.0), "post_ms": tm.get("post_ms", 0.0),
+        "track_ms": tm.get("track_ms", 0.0), "reid_ms": tm.get("reid_ms", 0.0),
+        "stab_ms": tm.get("stab_ms", 0.0), "encode_ms": tm.get("encode_ms", 0.0),
+        "mem_active": len(mb.active_tracks) if mb is not None else len(step.raw_detections),
+        "mem_dormant": len(getattr(mb, "dormant_tracks", {})) if mb is not None else 0,
+        "mem_lost": len(mb.lost_tracks) if mb is not None else 0,
+        "consolidated_people": int(getattr(mb, "consolidated_unique_people", len(step.raw_detections))) if mb is not None else 0,
+        "proto_total": int(proto_cache.get("total", 0)),
+        "ema_locked_this": int(getattr(mb, "ema_locked_this_frame", 0)) if mb is not None else 0,
+        "reid_total": step.reid_total, "fsm_state": step.fsm_state, "center_offset": step.center_offset,
+        "h264_q": h264_queue_size, "recording": step.recording,
+    }
+    kwargs = {
+        "layer_metrics": layer_metrics,
+        "layer4_events": mem_evs,
+        "prototype_bank": proto_cache.get("snap"),
+    }
+    try:
+        sink.record_frame(
+            step.frame_idx, step.raw_detections, step.stabilized, status_meta,
+            edge_resources=edge_resources, **kwargs,
+        )
+    except TypeError as exc:
+        if "edge_resources" not in str(exc):
+            raise
+        sink.record_frame(step.frame_idx, step.raw_detections, step.stabilized, status_meta, **kwargs)

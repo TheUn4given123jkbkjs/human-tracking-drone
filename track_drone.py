@@ -17,10 +17,10 @@ from src.config import (
     DEFAULT_MODEL,
     DEFAULT_TRACKER,
 )
-from src.detector import UAVDetector
-from src.pipeline import UAVTrackingPipeline
-from src.tracker import UAVTracker
-from src.visualizer import TrackingVisualizer
+from src.controllers.cli_controller import UAVTrackingPipeline
+from src.models.detector import UAVDetector
+from src.models.tracker import UAVTracker
+from src.views.overlay_view import LiveOpenCVPreview, TrackingVisualizer
 
 _DEFAULT_SAMPLE_SRC = "data/gettyimages-1345327468-640_adpp.mp4"
 
@@ -118,7 +118,13 @@ def main() -> None:
         feature_update_interval=args.feat_interval, reid_backend=args.reid_backend,
     )
     visualizer = TrackingVisualizer(max_trail_len=35, show_trail=args.trail)
-    pipeline = UAVTrackingPipeline(detector=detector, tracker=tracker, visualizer=visualizer, frame_step=args.step)
+    pipeline = UAVTrackingPipeline(
+        detector=detector,
+        tracker=tracker,
+        visualizer=visualizer,
+        frame_step=args.step,
+        preview_factory=LiveOpenCVPreview,
+    )
 
     src_str = str(args.source).strip().lower()
     is_live = (

@@ -93,6 +93,7 @@ class BBoxTelemetryStore:
         self._event_counts: Dict[str, int] = {}
         self._prototype_bank: Dict[str, Any] = {}
         self._layers_latest: Dict[str, Any] = {}
+        self._edge_resources: Dict[str, Any] = {}
         self._total_frames: int = 0
         self._any_raw: int = 0
         self._any_stab: int = 0
@@ -113,14 +114,13 @@ class BBoxTelemetryStore:
         self._png_renderer = renderer
 
     def _reset_counters_locked(self) -> None:
-        self._history.clear()
-        self._session_events.clear()
-        self._event_counts.clear()
-        self._prototype_bank.clear()
-        self._layers_latest.clear()
+        for col in (
+            self._history, self._session_events, self._event_counts,
+            self._prototype_bank, self._layers_latest, self._edge_resources, self._track_hits,
+        ):
+            col.clear()
         self._total_frames = self._any_raw = self._any_stab = 0
         self._ff_events = self._occ_ff_events = self._spike_events = 0
-        self._track_hits.clear()
         self._snap_cache = None
         self._t0 = time.perf_counter()
 
@@ -241,6 +241,7 @@ class BBoxTelemetryStore:
         layer_metrics: Optional[Dict[str, Any]] = None,
         layer4_events: Optional[List[Dict[str, Any]]] = None,
         prototype_bank: Optional[Dict[str, Any]] = None,
+        edge_resources: Optional[Dict[str, Any]] = None,
     ) -> None:
         tracks_snap, ff_this, occ_ff_this, sp_this, has_crossover = self._extract_tracks_and_crossover(stabilized)
         lm = dict(layer_metrics) if layer_metrics else {}
@@ -283,6 +284,8 @@ class BBoxTelemetryStore:
                     self._session_events.append(ev_copy)
             if prototype_bank is not None:
                 self._prototype_bank = prototype_bank
+            if edge_resources is not None:
+                self._edge_resources = dict(edge_resources)
 
             self._history.append({
                 "f": frame_idx, "t": t_rel, "any_raw": bool(raw_detections), "any_stab": bool(stabilized),
@@ -395,6 +398,7 @@ class BBoxTelemetryStore:
             st = dict(self._meta)
             last_exp = dict(self._last_export) if self._last_export else None
             layers_latest, ev_counts, proto_bank = dict(self._layers_latest), dict(self._event_counts), dict(self._prototype_bank)
+            edge_res = dict(self._edge_resources)
             ev_total = len(self._session_events)
             raw_evs = (
                 list(islice(self._session_events, max(0, ev_total - ev_lim), ev_total))
@@ -423,7 +427,7 @@ class BBoxTelemetryStore:
             "jitter_reduction_pct": jitter_red, "selected_ids": selected_ids, "frames": frames,
             "crossovers": crossovers, "series": series, "layers_latest": layers_latest, "layer_series": layer_series,
             "session_events": evs_slice, "session_event_total": ev_total, "event_counts": ev_counts,
-            "prototype_bank": proto_bank, "record_path": st.get("record_path"),
+            "prototype_bank": proto_bank, "edge_resources": edge_res, "record_path": st.get("record_path"),
             "videos_dir": str(PROJECT_ROOT / DEFAULT_OUTPUT_DIR), "telemetry_dir": str(PROJECT_ROOT / DEFAULT_TELEMETRY_DIR),
             "last_export": last_exp, "total_tracked_ids": total_tracked_ids,
             "consolidated_unique_people": int(layers_latest.get("l4_memory", {}).get("consolidated_people") or total_tracked_ids),

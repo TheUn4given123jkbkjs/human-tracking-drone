@@ -271,7 +271,7 @@ def score_against_waiting_pool(
         is_border_exit_long = bool(lost_track.exited_border and lost_track.lost_elapsed_sec > mb.border_exit_no_prox_sec)
         head_dist, head_bonus = _compute_head_cue(lost_track, h_now, is_border_exit_long)
         eff_dist = min(dist, head_dist) if (not is_border_exit_long and not lost_track.exited_border and head_dist < dist) else dist
-        max_dist = compute_spatial_limit(lost_track, mb.max_spatial_distance, mb.border_exit_no_prox_sec, frame_diag)
+        max_dist = max(compute_spatial_limit(lost_track, mb.max_spatial_distance, mb.border_exit_no_prox_sec, frame_diag), 0.95 * frame_diag if getattr(lost_track, "exited_by_camera_pan", False) else 0.0)
         if eff_dist > max_dist:
             continue
         near_radius = max(90.0, 1.0 * lost_track.last_box_size)
@@ -449,7 +449,8 @@ def match_immediate_reid(
 ) -> Set[int]:
     """Đối khớp Re-ID tức thời cho các ứng viên sạch bên trong khung hình bằng Hungarian."""
     defer_to_tentative: Set[int] = set()
-    if not reid_indices or not (mb.lost_tracks or any(d > 0 for d in mb.dormant_tracks)):
+    has_cold = bool(getattr(getattr(mb, "consolidator", None), "cold_archive", None))
+    if not reid_indices or not (mb.lost_tracks or any(d > 0 for d in mb.dormant_tracks) or has_cold):
         return defer_to_tentative
 
     candidate_pairs: List[Tuple[float, float, int, int, int, float, float]] = []
@@ -502,4 +503,6 @@ def match_immediate_reid(
 
     for _, eff_sim, idx_pos, lost_id, best_anchor, dist_px, req_t in solve_hungarian_reid(candidate_pairs):
         _commit_immediate_reid_match(mb, cands[idx_pos], idx_pos, lost_id, eff_sim, best_anchor, dist_px, req_t, frame_idx, results, current_ids, frame_events)
+    if has_cold:
+        mb.consolidator.try_immediate_cold_recovery(mb, reid_indices, cands, results, current_ids, frame_idx, frame_events, defer_to_tentative)
     return defer_to_tentative

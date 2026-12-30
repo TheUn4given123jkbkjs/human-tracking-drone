@@ -15,11 +15,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
-from src.stream_receiver import BaseStreamReceiver, StreamReceiverFactory
-from src.detector import UAVDetector
-from src.tracker import UAVTracker
-from src.visualizer import TrackingVisualizer
-from src.pipeline import UAVTrackingPipeline
+from src.controllers.cli_controller import UAVTrackingPipeline
+from src.models.detector import UAVDetector
+from src.models.stream import BaseStreamReceiver, StreamReceiverFactory
+from src.models.tracker import UAVTracker
+from src.views.overlay_view import TrackingVisualizer
 
 @StreamReceiverFactory.register("mock_wifi_test")
 class MockWifiDroneReceiver(BaseStreamReceiver):

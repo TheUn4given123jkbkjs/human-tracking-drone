@@ -15,7 +15,7 @@ import cv2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.stream_receiver import BaseStreamReceiver, StreamReceiverFactory
+from src.models.stream import BaseStreamReceiver, StreamReceiverFactory
 
 
 @StreamReceiverFactory.register("my_drone")
@@ -49,11 +49,16 @@ class MyDroneReceiver(BaseStreamReceiver):
 
 
 if __name__ == "__main__":
-    from src.detector import UAVDetector
-    from src.tracker import UAVTracker
-    from src.pipeline import UAVTrackingPipeline
+    from src.controllers.cli_controller import UAVTrackingPipeline
+    from src.models.detector import UAVDetector
+    from src.models.tracker import UAVTracker
+    from src.views.overlay_view import TrackingVisualizer
 
     source = sys.argv[1] if len(sys.argv) > 1 else "data/gettyimages-1345327468-640_adpp.mp4"
     detector = UAVDetector(model_path="yolo26n_merged")
-    pipeline = UAVTrackingPipeline(detector=detector, tracker=UAVTracker(detector=detector))
+    pipeline = UAVTrackingPipeline(
+        detector=detector,
+        tracker=UAVTracker(detector=detector),
+        visualizer=TrackingVisualizer(),
+    )
     pipeline.run_video(source, max_frames=15, stream_type="my_drone")

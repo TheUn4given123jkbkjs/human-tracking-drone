@@ -44,7 +44,8 @@ def select_active_winners(mb: Any, raw_detections: List[Dict[str, Any]]) -> Dict
 def should_extract_active(
     mb: Any, cid: int, track: TrackMemory, frame_idx: int, is_clean: bool, ema_locked: bool
 ) -> bool:
-    if track.tentative_reid_active and is_clean and (len(mb.lost_tracks) > 0 or len(mb.dormant_tracks) > 0):
+    has_cold = bool(getattr(getattr(mb, "consolidator", None), "cold_archive", None))
+    if track.tentative_reid_active and is_clean and (len(mb.lost_tracks) > 0 or len(mb.dormant_tracks) > 0 or has_cold):
         return True
     if ema_locked:
         return False

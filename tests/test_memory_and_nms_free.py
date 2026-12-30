@@ -18,10 +18,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
-from src.bbox_stabilizer import BBoxStabilizer, GlobalMotionEstimator
-from src.detector import UAVDetector
-from src.memory import AppearanceMemoryBank, TrackMemory
-from src.tracker import UAVTracker
+from src.models.detector import UAVDetector
+from src.models.reid.memory_bank import AppearanceMemoryBank
+from src.models.reid.prototype_gallery import TrackMemory
+from src.models.stabilizer import BBoxStabilizer, GlobalMotionEstimator
+from src.models.tracker import UAVTracker
 
 
 def test_memory_time_based_part_reid_and_occlusion_hold():

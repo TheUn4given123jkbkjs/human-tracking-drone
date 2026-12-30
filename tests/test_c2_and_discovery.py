@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
-from src.drone_link import (
+from src.models.c2 import (
     DroneLinkFactory,
     LocalMockDroneLink,
     _build_wlan_profile_xml,
@@ -28,8 +28,8 @@ from src.drone_link import (
     discover_udp_drones,
     parse_netsh_wlan_networks,
 )
-from src.memory import AppearanceMemoryBank
-from src.target_protocol import DroneFlightState
+from src.models.c2.protocol import DroneFlightState
+from src.models.reid.memory_bank import AppearanceMemoryBank
 
 
 def test_udp_drone_link_loopback():

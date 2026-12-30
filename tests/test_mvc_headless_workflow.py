@@ -44,15 +44,15 @@ def _count_sloc(src_text: str) -> int:
 def test_mvc_one_way_ast_dependency_boundary_and_code_limits():
     """
     1. Quét AST 100% `src/models/**` & `src/controllers/**`: cấm tuyệt đối mọi import sang
-       `src.views`, `src.web_dashboard`, `src.debug_dashboard`, `http.server`, `webbrowser`, `matplotlib`.
+       `src.views`, `http.server`, `webbrowser`, `matplotlib` và xác nhận 0 tệp facade cũ trong `src/`.
     2. Quét SLOC & độ dài hàm trên toàn bộ mã sản xuất (`src/**`, entrypoints, scripts chính):
        0 tệp > 450 SLOC, 0 hàm > 75 dòng.
     """
+    assert sorted(p.name for p in (ROOT / "src").glob("*.py")) == ["__init__.py", "config.py"], (
+        "Phát hiện tệp facade tồn dư ở thư mục gốc `src/`!"
+    )
     forbidden_prefixes = (
         "src.views",
-        "src.web_dashboard",
-        "src.debug_dashboard",
-        "src.visualizer",
         "http.server",
         "http",
         "webbrowser",
@@ -136,7 +136,7 @@ assert u_res.status == "ACK_OK"
 link.disconnect()
 
 forbidden_loaded = [
-    m for m in ("http.server", "webbrowser", "matplotlib", "src.views.web_view", "src.web_dashboard")
+    m for m in ("http.server", "webbrowser", "matplotlib", "src.views.web_view", "src.views.debug_view")
     if m in sys.modules
 ]
 snap = store.get_snapshot(limit=50)
@@ -161,8 +161,8 @@ def test_botsort_unmasked_precomputed_feats_never_contaminate_mask_reid_gallery(
     Kiểm chứng bản vá WP53: khi có `mask` từ `YOLO26n-seg`, vector `precomputed_feats` không mask
     của BoT-SORT KHÔNG BAO GIỜ được phép lọt vào Prototype Bank hay `_lock_anchor_protos`.
     """
-    from src.features import AppearanceFeatureExtractor
-    from src.memory import AppearanceMemoryBank
+    from src.models.reid.features import AppearanceFeatureExtractor
+    from src.models.reid.memory_bank import AppearanceMemoryBank
 
     v_clean_masked = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
     v_poison_unmasked = np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)

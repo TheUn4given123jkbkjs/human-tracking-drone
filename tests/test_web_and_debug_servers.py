@@ -23,9 +23,9 @@ if str(ROOT) not in sys.path:
 os.chdir(ROOT)
 
 from src.config import DEFAULT_OUTPUT_DIR, DEFAULT_TELEMETRY_DIR
-from src.debug_dashboard import BBoxTelemetryStore, create_debug_server
-from src.target_protocol import DroneFlightState
-from src.web_dashboard import create_dashboard_server
+from src.models.c2.protocol import DroneFlightState
+from src.views.debug_view import BBoxTelemetryStore, create_debug_server
+from src.views.web_view import create_dashboard_server
 
 _DIRECT_OPENER = build_opener(ProxyHandler({}))
 
@@ -170,9 +170,9 @@ def test_package_handoff_zip_integrity():
                 "UAV_GCS_Dashboard/run.cmd",
                 "UAV_GCS_Dashboard/launch_dashboard.py",
                 "UAV_GCS_Dashboard/configs/botsort_uav.yaml",
-                "UAV_GCS_Dashboard/src/web_dashboard.py",
+                "UAV_GCS_Dashboard/src/views/web_view.py",
                 "UAV_GCS_Dashboard/src/controllers/tracking_workflow.py",
-                "UAV_GCS_Dashboard/src/drone_link.py",
+                "UAV_GCS_Dashboard/src/models/c2/transports.py",
                 "UAV_GCS_Dashboard/web/index.html",
                 "UAV_GCS_Dashboard/web/i18n.js",
                 "UAV_GCS_Dashboard/models/yolo26n_merged/weights/best.pt",
@@ -184,7 +184,7 @@ def test_package_handoff_zip_integrity():
 
 
 def test_debug_dashboard_separate_server_and_outputs():
-    """Kiểm chứng src/debug_dashboard.py chạy độc lập và tách outputs/videos vs outputs/telemetry."""
+    """Kiểm chứng src/views/debug_view.py chạy độc lập và tách outputs/videos vs outputs/telemetry."""
     assert str(DEFAULT_OUTPUT_DIR).replace("\\", "/") == "outputs/videos"
     assert str(DEFAULT_TELEMETRY_DIR).replace("\\", "/") == "outputs/telemetry"
 

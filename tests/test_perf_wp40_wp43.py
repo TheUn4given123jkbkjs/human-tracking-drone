@@ -15,10 +15,10 @@ import numpy as np
 import pytest
 import torch
 
-from src.bbox_stabilizer import GlobalMotionEstimator
-from src.debug_dashboard import BBoxTelemetryStore
-from src.reid_backbone import OSNetReIDExtractor
-from src.stream_receiver import CameraStreamReceiver
+from src.models.reid.osnet_extractor import OSNetReIDExtractor
+from src.models.stabilizer import GlobalMotionEstimator
+from src.models.stream import CameraStreamReceiver
+from src.models.telemetry import BBoxTelemetryStore
 
 ROOT = Path(__file__).resolve().parent.parent
 

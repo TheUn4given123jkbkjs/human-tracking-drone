@@ -119,7 +119,7 @@ class TrackMemory:
         self.velocity: Tuple[float, float] = (0.0, 0.0)
         self.hits, self.lost_frames, self.lost_elapsed_sec = 1, 0, 0.0
         self.is_locked = self.was_ema_locked = False
-        self.exited_border = self.recent_border_clip = False
+        self.exited_border = self.exited_by_camera_pan = self.recent_border_clip = False
         self.tentative_reid_active = self.was_tentative = self.tentative_ambiguous_logged = False
         self.tentative_raw_id: Optional[int] = None
         self.tentative_clean_feats: List[Tuple[np.ndarray, float]] = []

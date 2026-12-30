@@ -19,12 +19,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
-from src.bbox_stabilizer import BBoxStabilizer, GlobalMotionEstimator, compute_iomin, xyxy_to_cxcywh
-from src.debug_dashboard import BBoxTelemetryStore
-from src.memory import AppearanceMemoryBank
-from src.pipeline import H264VideoWriter
-from src.stream_receiver import G3WindowStreamReceiver
-from src.web_dashboard import _AsyncJpegEncoder
+from src.models.geometry import compute_iomin, xyxy_to_cxcywh
+from src.models.reid.memory_bank import AppearanceMemoryBank
+from src.models.stabilizer import BBoxStabilizer, GlobalMotionEstimator
+from src.models.stream import G3WindowStreamReceiver, H264VideoWriter
+from src.models.telemetry import BBoxTelemetryStore
+from src.views.mjpeg_encoder import AsyncJpegEncoder as _AsyncJpegEncoder
 
 
 def test_g3_autocrop_and_bbox_stabilizer_60fps_spike_gating():

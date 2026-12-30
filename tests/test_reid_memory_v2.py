@@ -11,8 +11,9 @@ Bộ kiểm thử tự động toàn diện cho kiến trúc Re-ID & Memory Bank
 import numpy as np
 import pytest
 
-from src.features import AppearanceFeatureExtractor
-from src.memory import AppearanceMemoryBank, compute_crop_quality
+from src.models.reid.crop_quality import compute_crop_quality
+from src.models.reid.features import AppearanceFeatureExtractor
+from src.models.reid.memory_bank import AppearanceMemoryBank
 
 
 class _StubFeatureExtractor(AppearanceFeatureExtractor):
@@ -277,7 +278,7 @@ def test_tentative_promotion_clears_hold_ghost_and_dormant_boundary_recovery():
     2. Khi người `#1` vừa vào `dormant_tracks` (<= 0.35s) mà có `raw_id` mới bước vào sát mép,
        hệ thống vẫn kích hoạt `TENTATIVE_WAIT` và phục hồi đúng `#1` sau khi `#1` lên `lost_tracks`.
     """
-    from src.bbox_stabilizer import BBoxStabilizer
+    from src.models.stabilizer import BBoxStabilizer
 
     frame = _make_textured_frame(640, 480)
     vA = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)

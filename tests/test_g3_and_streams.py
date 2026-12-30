@@ -19,11 +19,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
-from src.debug_dashboard import BBoxTelemetryStore
-from src.memory import AppearanceMemoryBank
-from src.pipeline import H264VideoWriter
-from src.stream_receiver import G3WindowStreamReceiver, StreamReceiverFactory
-from src.visualizer import TrackingVisualizer
+from src.models.reid.memory_bank import AppearanceMemoryBank
+from src.models.stream import G3WindowStreamReceiver, H264VideoWriter, StreamReceiverFactory
+from src.views.debug_view import BBoxTelemetryStore
+from src.views.overlay_view import TrackingVisualizer
 
 
 def test_g3_receiver_mock_lifecycle():

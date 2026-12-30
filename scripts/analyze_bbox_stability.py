@@ -19,9 +19,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.bbox_stabilizer import BBoxStabilizer, bbox_side_length, compute_iou, xyxy_to_cxcywh
-from src.detector import UAVDetector
-from src.tracker import UAVTracker
+from src.models.detector import UAVDetector
+from src.models.geometry import bbox_side_length, compute_iou, xyxy_to_cxcywh
+from src.models.stabilizer import BBoxStabilizer
+from src.models.tracker import UAVTracker
 from src.views.telemetry_charts import (
     _plot_bbox_flagging_chart,
     compute_rms_accel,

@@ -10,8 +10,8 @@ tracker_type: botsort
 track_high_thresh: 0.30   # Giảm nhiễu cửa kính/phát hiện mờ ở đầu vào
 track_low_thresh: 0.12    # Vẫn giữ tầng ghép 2 tin cậy thấp khi mục tiêu bị che khuất một phần
 new_track_thresh: 0.35    # Chặn vỡ 5,600+ track rác như ByteTrack new_track_thresh=0.22
-track_buffer: 60          # Đệm Kalman 60 frame (~2.0-2.4s @ 25-30 FPS)
-match_thresh: 0.80        # Ngưỡng ghép Hungarian
+track_buffer: 90          # Đệm Kalman 90 frame (~3.0-3.6s @ 25-30 FPS) chống đứt mảnh crowd/pan
+match_thresh: 0.85        # Ngưỡng ghép Hungarian mở rộng cho đám đông / camera xoay
 fuse_score: True          # Kết hợp độ tin cậy vào ma trận chi phí
 gmc_method: None          # Tái sử dụng GlobalMotionEstimator (WP46.1)
 proximity_thresh: 0.50    # Cổng không gian IoU trước khi ghép ngoại hình

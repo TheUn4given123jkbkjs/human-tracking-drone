@@ -5,6 +5,7 @@ kết hợp chia sẻ GMC song song, cắt ROI mask trực tiếp trên GPU và 
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import torch
@@ -232,7 +233,30 @@ class UAVTracker:
             new_data[:, 4] = torch.tensor(new_ids, dtype=new_data.dtype, device=new_data.device)
             res.boxes.data = new_data
 
-    def _track_with_memory(self, frame: np.ndarray, res: Any, dt: Optional[float]) -> None:
+    @staticmethod
+    def _compute_pan_mag(gmc_matrix: Optional[np.ndarray], gmc_future: Any) -> float:
+        if gmc_future is not None:
+            try:
+                if (not hasattr(gmc_future, "done")) or gmc_future.done():
+                    res = gmc_future.result()
+                    if isinstance(res, tuple) and len(res) >= 2:
+                        dx, dy = float(res[0]), float(res[1])
+                        if math.isfinite(dx) and math.isfinite(dy):
+                            return float(math.hypot(dx, dy))
+                    if isinstance(res, tuple) and len(res) >= 5 and res[4] is not None:
+                        gmc_matrix = res[4]
+            except Exception:
+                pass
+        if gmc_matrix is not None:
+            try:
+                mat = np.asarray(gmc_matrix, dtype=np.float32)
+                if mat.shape == (2, 3) and np.all(np.isfinite(mat)):
+                    return float(math.hypot(float(mat[0, 2]), float(mat[1, 2])))
+            except Exception:
+                pass
+        return 0.0
+
+    def _track_with_memory(self, frame: np.ndarray, res: Any, dt: Optional[float], pan_mag: float = 0.0) -> None:
         assert self.memory_bank is not None
         raw_detections: List[Dict[str, Any]] = []
         has_boxes = res.boxes is not None and res.boxes.id is not None and len(res.boxes.id) > 0
@@ -255,7 +279,7 @@ class UAVTracker:
             else None
         )
         processed = self.memory_bank.process_frame(
-            frame, self.frame_idx, raw_detections, dt=dt, precomputed_feats=precomputed
+            frame, self.frame_idx, raw_detections, dt=dt, precomputed_feats=precomputed, pan_mag=pan_mag
         )
         if has_boxes:
             self._rewrite_box_ids(res, [p["track_id"] for p in processed])
@@ -302,7 +326,8 @@ class UAVTracker:
             self._ensure_botsort_hooks(frame)
 
         if self.use_memory and self.memory_bank is not None:
-            self._track_with_memory(frame, res, dt)
+            pan_mag = self._compute_pan_mag(gmc_matrix=gmc_matrix, gmc_future=gmc_future)
+            self._track_with_memory(frame, res, dt, pan_mag=pan_mag)
         else:
             self._track_baseline(res)
         return res

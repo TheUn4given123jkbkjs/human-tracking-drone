@@ -252,10 +252,13 @@ def deduplicate_lost_clones(mb: Any, frame_idx: int, frame_events: List[Dict[str
 
 
 def update_coexistence_graph(active_tracks: Dict[int, TrackMemory], current_ids: Set[int]) -> None:
-    """Ghi nhận quan hệ đồng hiện diện giữa các canonical ID > 0 đang active cùng khung."""
+    """Ghi nhận quan hệ đồng hiện diện giữa các canonical ID > 0 và track tạm `< 0` đang active cùng khung."""
     confirmed = [cid for cid in current_ids if cid > 0 and cid in active_tracks]
     for i_c, ca in enumerate(confirmed):
         ta = active_tracks[ca]
         for cb in confirmed[i_c + 1 :]:
             ta.coexisted_ids.add(cb)
             active_tracks[cb].coexisted_ids.add(ca)
+    for pid in current_ids:
+        if pid < 0 and pid in active_tracks and confirmed:
+            active_tracks[pid].coexisted_ids.update(confirmed)

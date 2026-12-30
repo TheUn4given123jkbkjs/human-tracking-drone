@@ -64,14 +64,22 @@ class GlobalMotionEstimator:
         self.work_w, self.work_h = int(work_size[0]), int(work_size[1])
         self.min_response = float(min_response)
         self.max_corners = int(max_corners)
+        self._hanning_window: np.ndarray = cv2.createHanningWindow((self.work_w, self.work_h), cv2.CV_32F)
         self._prev_gray: Optional[np.ndarray] = None
         self._prev_shape: Optional[Tuple[int, int]] = None
         self.last_affine_full: np.ndarray = np.eye(2, 3, dtype=np.float32)
+        self.last_pan_mag: float = 0.0
+        self.last_method: str = "identity"
+
+    def _set_identity(self) -> None:
+        self.last_affine_full = np.eye(2, 3, dtype=np.float32)
+        self.last_pan_mag = 0.0
+        self.last_method = "identity"
 
     def reset(self) -> None:
         self._prev_gray = None
         self._prev_shape = None
-        self.last_affine_full = np.eye(2, 3, dtype=np.float32)
+        self._set_identity()
 
     def _build_bg_mask(
         self,
@@ -115,8 +123,8 @@ class GlobalMotionEstimator:
             cur,
             pts0,
             None,
-            winSize=(15, 15),
-            maxLevel=2,
+            winSize=(21, 21),
+            maxLevel=3,
             criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 0.03),
         )
         if pts1 is None or status is None:
@@ -137,42 +145,80 @@ class GlobalMotionEstimator:
             return None, quality
         return M, quality
 
+    def _estimate_phase_fallback(
+        self,
+        prev: np.ndarray,
+        cur: np.ndarray,
+        bg_mask: Optional[np.ndarray],
+    ) -> Tuple[Optional[np.ndarray], float]:
+        """Fallback dịch chuyển toàn cục qua `cv2.phaseCorrelate` khi camera xoay nhanh làm nhòe LK."""
+        if bg_mask is not None:
+            bg_ratio = float(np.count_nonzero(bg_mask)) / float(max(1, self.work_w * self.work_h))
+            if bg_ratio < 0.25:
+                return None, 0.0
+        try:
+            (dx_s, dy_s), resp = cv2.phaseCorrelate(
+                prev.astype(np.float32, copy=False),
+                cur.astype(np.float32, copy=False),
+                self._hanning_window,
+            )
+        except cv2.error:
+            return None, 0.0
+        dx_f, dy_f, resp_f = float(dx_s), float(dy_s), float(resp)
+        if not (math.isfinite(dx_f) and math.isfinite(dy_f) and math.isfinite(resp_f)):
+            return None, 0.0
+        if resp_f < 0.18 or math.hypot(dx_f, dy_f) > 0.45 * self.work_w or abs(dy_f) > 0.45 * self.work_h:
+            return None, max(0.0, resp_f)
+        # OpenCV phaseCorrelate(prev, cur) trả độ dịch (dx_s, dy_s) của cur so với prev — cùng dấu với LK prev -> cur
+        return np.array([[1.0, 0.0, dx_f], [0.0, 1.0, dy_f]], dtype=np.float64), resp_f
+
     def estimate(
         self,
         frame: np.ndarray,
         fg_boxes: Optional[List[Tuple[float, float, float, float]]] = None,
     ) -> Tuple[float, float, float]:
         if frame is None or frame.ndim < 2 or frame.shape[0] < 32 or frame.shape[1] < 32:
+            self._set_identity()
             return 0.0, 0.0, 0.0
         fh, fw = frame.shape[:2]
-        src_gray = frame[:, :, 1] if frame.ndim == 3 else frame
-        cur = cv2.resize(src_gray, (self.work_w, self.work_h), interpolation=cv2.INTER_AREA)
+        if frame.ndim == 3:
+            cur = cv2.extractChannel(cv2.resize(frame, (self.work_w, self.work_h), interpolation=cv2.INTER_LINEAR), 1)
+        else:
+            cur = cv2.resize(frame, (self.work_w, self.work_h), interpolation=cv2.INTER_LINEAR)
 
         if self._prev_gray is None or self._prev_shape != (fh, fw):
             self._prev_gray = cur
             self._prev_shape = (fh, fw)
-            self.last_affine_full = np.eye(2, 3, dtype=np.float32)
+            self._set_identity()
             return 0.0, 0.0, 1.0
 
         prev = self._prev_gray
-        bg_mask, skip_gmc = self._build_bg_mask(fw, fh, fg_boxes)
+        bg_mask, fg_saturated = self._build_bg_mask(fw, fh, fg_boxes)
         self._prev_gray = cur
         self._prev_shape = (fh, fw)
-        if skip_gmc:
-            self.last_affine_full = np.eye(2, 3, dtype=np.float32)
+        if fg_saturated:
+            self._set_identity()
             return 0.0, 0.0, 0.0
 
         M, quality = self._track_sparse_affine(prev, cur, bg_mask)
+        method = "lk_affine"
         if M is None:
-            self.last_affine_full = np.eye(2, 3, dtype=np.float32)
-            return 0.0, 0.0, quality
+            M, phase_resp = self._estimate_phase_fallback(prev, cur, bg_mask)
+            if M is not None:
+                quality, method = phase_resp, "phase_fallback"
+            else:
+                self._set_identity()
+                return 0.0, 0.0, max(quality, phase_resp)
 
         cx_s, cy_s = self.work_w * 0.5, self.work_h * 0.5
         dx_s = float(M[0, 0] * cx_s + M[0, 1] * cy_s + M[0, 2]) - cx_s
         dy_s = float(M[1, 0] * cx_s + M[1, 1] * cy_s + M[1, 2]) - cy_s
         if not math.isfinite(dx_s) or not math.isfinite(dy_s):
+            self._set_identity()
             return 0.0, 0.0, 0.0
-        if abs(dx_s) > self.work_w * 0.40 or abs(dy_s) > self.work_h * 0.40:
+        max_ratio = 0.45 if method == "phase_fallback" else 0.40
+        if abs(dx_s) > self.work_w * max_ratio or abs(dy_s) > self.work_h * max_ratio:
+            self._set_identity()
             return 0.0, 0.0, quality
 
         sx_inv = fw / float(self.work_w)
@@ -185,4 +231,7 @@ class GlobalMotionEstimator:
             dtype=np.float32,
         )
         self.last_affine_full = m_full if np.all(np.isfinite(m_full)) else np.eye(2, 3, dtype=np.float32)
-        return float(dx_s) * sx_inv, float(dy_s) * sy_inv, quality
+        dx_full, dy_full = float(dx_s) * sx_inv, float(dy_s) * sy_inv
+        self.last_pan_mag = float(math.hypot(dx_full, dy_full))
+        self.last_method = method
+        return dx_full, dy_full, quality

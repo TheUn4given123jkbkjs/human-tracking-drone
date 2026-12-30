@@ -83,10 +83,10 @@ def _commit_tentative_match(
         return
     n_clean = len(prov_tr.tentative_clean_feats)
     current_ids.discard(prov_cid)
-    reacq.exited_border = reacq.tentative_reid_active = False
+    reacq.exited_border = reacq.exited_by_camera_pan = reacq.tentative_reid_active = False
     reacq.tentative_clean_feats.clear()
     p_ev = reacq.update(
-        q_vec, prov_tr.last_bbox, frame_idx, allow_feature_update=True, slicing_mode=reacq.slicing_mode,
+        q_vec, prov_tr.last_bbox, frame_idx, allow_feature_update=(getattr(mb, "last_pan_mag", 0.0) <= 25.0), slicing_mode=reacq.slicing_mode,
         other_active_max_sim=mb._max_other_active_sim(lost_id, q_vec, slicing_mode=reacq.slicing_mode),
         inter_margin=mb.proto_inter_margin, quality_score=avg_q, is_border_clipped=False, head_anchor=prov_tr.last_head_anchor,
     )
@@ -159,7 +159,8 @@ def confirm_tentative_reid(
             continue
 
         margin, second_lid, second_score = compute_ambiguity_margin(passing, all_scores, mb=mb)
-        if second_lid is not None and margin < mb.ambiguity_margin:
+        n_cl, strong_amb = len(prov_tr.tentative_clean_feats), passing[0][1] >= 0.62
+        if second_lid is not None and margin < mb.ambiguity_margin and not (strong_amb and n_cl >= mb.tentative_max_frames + 10 and margin >= 0.025):
             mb.total_ambiguous_skips += 1
             if not prov_tr.tentative_ambiguous_logged:
                 prov_tr.tentative_ambiguous_logged = True
@@ -167,7 +168,7 @@ def confirm_tentative_reid(
                     "type": "REID_AMBIGUOUS", "f": frame_idx, "track_id": prov_cid,
                     "detail": f"Tạm giữ #{prov_cid} do mơ hồ ứng viên (#{passing[0][2]}={passing[0][0]:.2f} vs #{second_lid}={second_score:.2f}, margin={margin:.2f}<{mb.ambiguity_margin:.2f})",
                 })
-            if len(prov_tr.tentative_clean_feats) >= mb.tentative_max_frames:
+            if n_cl >= (mb.tentative_max_frames + 12 if strong_amb else mb.tentative_max_frames):
                 prov_tr.tentative_reid_active = False
                 prov_tr.tentative_clean_feats.clear()
                 if prov_cid < 0:
@@ -201,9 +202,9 @@ def spawn_unmatched_tracks(
         cand = cands[idx_pos]
         raw_id, bbox = cand["raw_id"], cand["bbox"]
         feat_init = None if cand["from_unmasked_cache"] else cand["feat"]
-        has_waiting = bool(mb.lost_tracks) or any(d > 0 for d in mb.dormant_tracks)
+        has_waiting = bool(mb.lost_tracks) or any(d > 0 for d in mb.dormant_tracks) or bool(getattr(getattr(mb, "consolidator", None), "cold_archive", None))
         use_provisional = bool(
-            has_waiting and ((idx_pos in defer_to_tentative) or (not mb.lost_tracks and (cand["is_border_clipped"] or not cand["is_clean"])))
+            has_waiting and ((idx_pos in defer_to_tentative) or float(getattr(mb, "last_pan_mag", 0.0)) > 25.0 or (not mb.lost_tracks and (cand["is_border_clipped"] or not cand["is_clean"])))
         )
 
         if use_provisional:
@@ -260,7 +261,8 @@ def _rotate_active_and_dormant(
         tr = mb.active_tracks.pop(aid)
         tr.lost_frames += 1
         tr.lost_elapsed_sec += step_dt
-        tr.exited_border = is_exiting_border(tr, w_img, h_img, mb.border_margin_px)
+        tr.exited_by_camera_pan = float(getattr(mb, "last_pan_mag", 0.0)) >= 8.0
+        tr.exited_border = False if tr.exited_by_camera_pan else is_exiting_border(tr, w_img, h_img, mb.border_margin_px)
         if mb.dormant_grace_sec > 0.0:
             mb.dormant_tracks[aid] = tr
             newly_moved.add(aid)
@@ -340,8 +342,10 @@ def rotate_and_expire_pools(
                 "detail": f"Giải phóng #{lid} sau {tr.lost_elapsed_sec:.1f}s ({len(tr.prototypes)} góc nhìn, exit_border={tr.exited_border})",
             })
             del mb.lost_tracks[lid]
+            mb.consolidator.archive_expired_track(lid, tr)
             for rid in [r for r, c in mb.id_remap_table.items() if c == lid]:
                 del mb.id_remap_table[rid]
+    mb.consolidator.tick_cold_archive(step_dt)
 
 
 def _extract_shadow_feature(
@@ -375,7 +379,7 @@ def _commit_shadow_bridge(
     frame_events: List[Dict[str, Any]],
 ) -> None:
     (mb.dormant_tracks if in_dormant else mb.lost_tracks).pop(mapped_cid, None)
-    tr.exited_border = tr.tentative_reid_active = False
+    tr.exited_border = tr.exited_by_camera_pan = tr.tentative_reid_active = False
     tr.tentative_clean_feats.clear()
     f_upd = None if cand["from_unmasked_cache"] else cand["feat_by_mode"].get(tr.slicing_mode, cand["feat"])
     other_sim = (
@@ -384,7 +388,7 @@ def _commit_shadow_bridge(
         else 0.0
     )
     p_ev = tr.update(
-        f_upd, cand["bbox"], frame_idx, allow_feature_update=cand["is_clean"],
+        f_upd, cand["bbox"], frame_idx, allow_feature_update=bool(cand["is_clean"] and getattr(mb, "last_pan_mag", 0.0) <= 25.0),
         slicing_mode=tr.slicing_mode, other_active_max_sim=other_sim,
         inter_margin=mb.proto_inter_margin, quality_score=cand["q_score"],
         is_border_clipped=cand["is_border_clipped"], conf=cand["conf"],

@@ -9,11 +9,11 @@ import cv2
 import numpy as np
 import torchvision.ops
 
-from src.detector import UAVDetector
-from src.features import AppearanceFeatureExtractor, build_neighbor_occlusion_mask
-from src.reid_backbone import OSNetReIDExtractor
-from src.tracker import UAVTracker
-from src.visualizer import TrackingVisualizer
+from src.models.detector import UAVDetector
+from src.models.reid.features import AppearanceFeatureExtractor, build_neighbor_occlusion_mask
+from src.models.reid.osnet_extractor import OSNetReIDExtractor
+from src.models.tracker import UAVTracker
+from src.views.overlay_view import TrackingVisualizer
 
 
 def test_wp48_osnet_ain_x1_0_cudagraph_and_conv5_mask_pooling():

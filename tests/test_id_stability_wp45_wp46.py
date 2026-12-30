@@ -8,9 +8,10 @@ Bộ kiểm thử tự động cho Pha 1 (H0 — WP45 & WP46):
 
 import numpy as np
 
-from src.debug_dashboard import BBoxTelemetryStore
-from src.features import AppearanceFeatureExtractor
-from src.memory import AppearanceMemoryBank, TrackMemory
+from src.models.reid.features import AppearanceFeatureExtractor
+from src.models.reid.memory_bank import AppearanceMemoryBank
+from src.models.reid.prototype_gallery import TrackMemory
+from src.models.telemetry import BBoxTelemetryStore
 
 
 class _StubDeepExtractor(AppearanceFeatureExtractor):
@@ -242,9 +243,9 @@ def test_wp46_target_lock_active_swap_guard_recovers_silent_crossing_swap():
 def test_wp46_botsort_shared_gmc_and_osnet_encoder_hooks():
     """Kiểm chứng BoT-SORT hợp nhất SharedGMCAdapter + OSNetBoTSORTEncoder, giữ nms_calls == 0."""
     import torchvision.ops
-    from src.bbox_stabilizer import GlobalMotionEstimator
-    from src.detector import UAVDetector
-    from src.tracker import UAVTracker
+    from src.models.detector import UAVDetector
+    from src.models.stabilizer import GlobalMotionEstimator
+    from src.models.tracker import UAVTracker
 
     orig_nms = torchvision.ops.nms
     nms_cnt = {"n": 0}
