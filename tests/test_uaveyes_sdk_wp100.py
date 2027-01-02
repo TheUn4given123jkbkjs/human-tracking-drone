@@ -220,3 +220,33 @@ def test_benchmarks_ledger_integrity_and_nms_free() -> None:
     )
     assert "[OK] Verified" in proc.stdout
     assert "NMS=0" in proc.stdout
+
+
+def test_web_uses_uaveyes_sdk_not_internal_ai_directly() -> None:
+    """Web GCS (`web_view`, `session_controller`, `session_helpers`) phải đi qua `uaveyes`, cấm gọi thẳng lõi AI."""
+    web_files = [
+        PROJECT_ROOT / "src" / "views" / "web_view.py",
+        PROJECT_ROOT / "src" / "controllers" / "session_controller.py",
+        PROJECT_ROOT / "src" / "controllers" / "session_helpers.py",
+    ]
+    forbidden_modules = (
+        "src.controllers.tracking_workflow",
+        "src.controllers.workflow_types",
+        "src.models.detector",
+        "src.models.tracker",
+    )
+    for p in web_files:
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        imports_uaveyes = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name == "uaveyes" or a.name.startswith("uaveyes."):
+                        imports_uaveyes = True
+                    assert not any(a.name.startswith(fm) for fm in forbidden_modules), f"{p.name} gọi thẳng {a.name}!"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "uaveyes" or mod.startswith("uaveyes."):
+                    imports_uaveyes = True
+                assert not any(mod.startswith(fm) for fm in forbidden_modules), f"{p.name} gọi thẳng {mod}!"
+        assert imports_uaveyes, f"{p.name} chưa import và dùng thư viện uaveyes!"

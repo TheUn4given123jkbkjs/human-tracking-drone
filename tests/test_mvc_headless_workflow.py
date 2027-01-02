@@ -77,7 +77,7 @@ def test_mvc_one_way_ast_dependency_boundary_and_code_limits():
         *sorted((ROOT / "src").rglob("*.py")),
         ROOT / "launch_dashboard.py",
         ROOT / "track_drone.py",
-        *sorted((ROOT / "scripts").glob("*.py")),
+        *sorted((ROOT / "deploy").glob("*.py")),
     ]
     sloc_violations = []
     fn_violations = []
@@ -215,7 +215,7 @@ def test_portable_handoff_zip_and_standalone_png_export_without_scripts():
     1. `build_handoff_zip` đóng gói đủ `configs/`, 8 tệp `web/*.js`, và 3 tầng `src/{models,controllers,views}/`.
     2. `BBoxTelemetryStore.export(save_png=True)` xuất PNG thành công ngay cả khi khóa `scripts.*` trong `sys.modules`.
     """
-    from scripts.package_handoff import build_handoff_zip
+    from deploy.package_handoff import build_handoff_zip
     from src.views.debug_view import BBoxTelemetryStore
 
     tmp_zip = ROOT / "local" / "test_mvc_handoff.zip"

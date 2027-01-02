@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import threading
-from typing import Any, Dict, Iterator, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -57,6 +57,8 @@ class UAVEyesEngine:
         self._workflow: Any = None
         self._active_stream_wf: Any = None
         self._lock = threading.RLock()
+        self.open_error_state: str = ""
+        self.open_error_message: str = ""
 
     def __enter__(self) -> "UAVEyesEngine":
         return self.open()
@@ -64,12 +66,24 @@ class UAVEyesEngine:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
-    def _build_workflow(self, **overrides: Any) -> Any:
+    def _build_workflow(
+        self,
+        *,
+        frame_renderer: Optional[Callable[..., Any]] = None,
+        frame_publisher: Optional[Callable[..., float]] = None,
+        on_loop_reset: Optional[Callable[[], None]] = None,
+        **overrides: Any,
+    ) -> Any:
         from src.controllers.tracking_workflow import TrackingWorkflow
         from src.controllers.workflow_types import WorkflowConfig
 
         wf_cfg = WorkflowConfig.from_pipeline_config(self.config, **overrides)
-        return TrackingWorkflow(wf_cfg)
+        return TrackingWorkflow(
+            wf_cfg,
+            frame_renderer=frame_renderer,
+            frame_publisher=frame_publisher,
+            on_loop_reset=on_loop_reset,
+        )
 
     def _target_workflow(self) -> Any:
         with self._lock:
@@ -84,7 +98,73 @@ class UAVEyesEngine:
                 self._workflow.open_headless()
         return self
 
-    def close(self) -> None:
+    def open_stream(
+        self,
+        source: Union[int, str, Path],
+        *,
+        stream_type: str = "auto",
+        record: bool = False,
+        record_path: Optional[str] = None,
+        loop_file: bool = False,
+        pace_file_fps: bool = False,
+        max_frames: Optional[int] = None,
+        frame_renderer: Optional[Callable[..., Any]] = None,
+        frame_publisher: Optional[Callable[..., float]] = None,
+        on_loop_reset: Optional[Callable[[], None]] = None,
+        telemetry_sink: Any = None,
+        drone_link: Any = None,
+    ) -> bool:
+        """Mở luồng camera / RTSP / G3 / video qua `uaveyes` (dùng chung cho Web GCS & app tích hợp)."""
+        st, src = _infer_stream_type(source, stream_type)
+        wf = self._build_workflow(
+            frame_renderer=frame_renderer,
+            frame_publisher=frame_publisher,
+            on_loop_reset=on_loop_reset,
+            source_type=st,
+            source=src,
+            record=bool(record),
+            record_path=record_path,
+            loop_file=bool(loop_file),
+            pace_file_fps=bool(pace_file_fps),
+            max_frames=max_frames,
+        )
+        if telemetry_sink is not None:
+            wf.attach_telemetry_sink(telemetry_sink)
+        if drone_link is not None:
+            wf.attach_drone_link(drone_link)
+        if not wf.open():
+            self.open_error_state = str(getattr(wf, "open_error_state", "") or "error")
+            self.open_error_message = str(getattr(wf, "open_error_message", "") or f"Không mở được nguồn {st}: {src}")
+            return False
+        with self._lock:
+            self._active_stream_wf = wf
+            self.open_error_state = ""
+            self.open_error_message = ""
+        return True
+
+    def iter_stream_steps(self, stop_event: Optional[threading.Event] = None) -> Iterator[Any]:
+        """Lặp từng bước luồng đã mở bởi `open_stream()` (giữ đủ metadata & trạng thái Frame Hold)."""
+        wf = self._target_workflow()
+        if wf is None:
+            raise RuntimeError("Chưa gọi open_stream() trước khi lặp luồng.")
+        yield from wf.iter_steps(stop_event=stop_event)
+
+    def attach_telemetry_sink(self, sink: Any) -> None:
+        wf = self._target_workflow()
+        if wf is not None:
+            wf.attach_telemetry_sink(sink)
+
+    def attach_drone_link(self, link: Any) -> None:
+        wf = self._target_workflow()
+        if wf is not None:
+            wf.attach_drone_link(link)
+
+    def get_memory_bank(self) -> Any:
+        wf = self._target_workflow()
+        tr = getattr(wf, "tracker", None) if wf is not None else None
+        return getattr(tr, "memory_bank", None) if tr is not None else None
+
+    def close(self, notify_telemetry: bool = True) -> None:
         """Giải phóng sạch tài nguyên & luồng nền (an toàn khi gọi nhiều lần)."""
         with self._lock:
             wfs = [self._active_stream_wf, self._workflow]
@@ -93,7 +173,7 @@ class UAVEyesEngine:
         for wf in wfs:
             if wf is not None:
                 try:
-                    wf.close()
+                    wf.close(notify_telemetry=notify_telemetry)
                 except Exception:
                     pass
 
@@ -193,6 +273,13 @@ class UAVEyesEngine:
         from src.models.detector import UAVDetector
 
         return UAVDetector.list_models(models_dir=models_dir)
+
+    @staticmethod
+    def list_sample_videos() -> List[str]:
+        """Liệt kê danh sách video mẫu sẵn có để chạy kiểm thử."""
+        from src.controllers.workflow_types import list_sample_videos
+
+        return list_sample_videos()
 
 
 __all__ = ["UAVEyesEngine"]

@@ -11,12 +11,8 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.config import DEFAULT_MODEL, DEFAULT_REID_ARCH, DEFAULT_TRACKER
-from src.controllers.tracking_workflow import (
-    TrackingStepResult,
-    WorkflowConfig,
-    list_sample_videos,
-)
 from src.models.c2 import DroneFlightState
+from uaveyes import UAVEyesConfig, UAVEyesEngine
 
 SESSION_CONFIG_KEYS = (
     "source_type",
@@ -70,7 +66,7 @@ def build_initial_camera_status() -> Dict[str, Any]:
 def normalize_session_config(
     current_cfg: Dict[str, Any],
     override_cfg: Optional[Dict[str, Any]] = None,
-    sample_videos_fn: Callable[[], List[str]] = list_sample_videos,
+    sample_videos_fn: Callable[[], List[str]] = UAVEyesEngine.list_sample_videos,
 ) -> Dict[str, Any]:
     """Hợp nhất và chuẩn hóa `source_type` / `source` trước khi mở luồng mới."""
     merged = dict(current_cfg)
@@ -121,7 +117,7 @@ def build_idle_status_update() -> Dict[str, Any]:
     }
 
 
-def build_live_status_update(step: TrackingStepResult) -> Tuple[Dict[str, Any], Tuple[int, int]]:
+def build_live_status_update(step: Any) -> Tuple[Dict[str, Any], Tuple[int, int]]:
     """Chuyển `TrackingStepResult` sang dict cập nhật `_status` cùng kích thước khung `(fw, fh)`."""
     fw = step.frame.shape[1] if step.frame is not None else 0
     fh = step.frame.shape[0] if step.frame is not None else 0
@@ -148,19 +144,14 @@ def build_live_status_update(step: TrackingStepResult) -> Tuple[Dict[str, Any], 
     return updates, (fw, fh)
 
 
-def build_workflow_config(cfg: Dict[str, Any]) -> WorkflowConfig:
-    """Chuyển cấu hình phiên sang `WorkflowConfig` cho Web GCS (có lặp file & giữ nhịp FPS)."""
-    return WorkflowConfig(
-        source_type=cfg["source_type"],
-        source=cfg["source"],
+def build_uaveyes_config(cfg: Dict[str, Any]) -> UAVEyesConfig:
+    """Chuyển cấu hình phiên Web GCS sang `UAVEyesConfig` của thư viện `uaveyes`."""
+    return UAVEyesConfig.default(
         model=cfg["model"],
         tracker=cfg.get("tracker", DEFAULT_TRACKER),
         use_memory=bool(cfg.get("use_memory", True)),
         reid_backend=str(cfg.get("reid_backend", "hybrid")),
         reid_arch=cfg.get("reid_arch", DEFAULT_REID_ARCH),
-        record=bool(cfg.get("record", False)),
-        loop_file=True,
-        pace_file_fps=True,
     )
 
 

@@ -112,9 +112,9 @@
 - **Ngoài thực tế bị hiện tượng gì?**
   - Khi bạn test xoay camera Pi 5 (`170157`), khung hình bị nhòe chuyển động khá nặng, làm AI nhận diện người khó hơn hẳn lúc đứng yên.
 - **Hiện tại đang làm gì nên mới bị vậy?**
-  - Trong repo mình đã thêm dòng `rpiCameraExposure: sport` (tốc độ màn trập nhanh chống nhòe) ở `scripts/pi5/mediamtx.yml`, nhưng **chưa chép đè file này sang con Pi 5 (`192.168.0.215`)** và chưa restart dịch vụ `pi5-rtsp`.
+  - Trong repo mình đã thêm dòng `rpiCameraExposure: sport` (tốc độ màn trập nhanh chống nhòe) ở `deploy/pi5/mediamtx.yml`, nhưng **chưa chép đè file này sang con Pi 5 (`192.168.0.215`)** và chưa restart dịch vụ `pi5-rtsp`.
 - **Hướng sửa cụ thể:**
-  - [ ] Chép `scripts/pi5/mediamtx.yml` sang Pi 5 (qua WinSCP hoặc `scp`), chạy `sudo systemctl restart pi5-rtsp`, rồi quay thử lại 1 đoạn xoay camera để so trực tiếp với `170157`.
+  - [ ] Chép `deploy/pi5/mediamtx.yml` sang Pi 5 (qua WinSCP hoặc `scp`), chạy `sudo systemctl restart pi5-rtsp`, rồi quay thử lại 1 đoạn xoay camera để so trực tiếp với `170157`.
 
 ---
 

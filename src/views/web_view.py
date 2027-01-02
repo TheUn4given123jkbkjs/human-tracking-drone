@@ -19,10 +19,9 @@ from src.config import (
     REID_WEIGHTS_REGISTRY,
 )
 from src.controllers.session_controller import GCSSessionController
-from src.controllers.tracking_workflow import list_sample_videos
 from src.models.c2 import connect_wifi_ssid, scan_drones_and_wifi
-from src.models.detector import UAVDetector
 from src.models.stream import probe_stream_url
+from uaveyes import UAVEyesEngine
 from src.views.http_utils import (
     JsonHTTPRequestHandler,
     configure_runtime_logging,
@@ -46,10 +45,6 @@ class GCSPipelineWorker(GCSSessionController):
             hold_renderer_factory=HoldBannerRenderer,
             jpeg_encoder_factory=lambda pub_fn: AsyncJpegEncoder(pub_fn, max_dim=1280, quality=82),
         )
-
-    @staticmethod
-    def _encode_jpeg(frame: Any, max_dim: int = 1280, quality: int = 82) -> bytes:
-        return AsyncJpegEncoder.encode_frame(frame, max_dim=max_dim, quality=quality)
 
 
 class GCSRequestHandler(JsonHTTPRequestHandler):
@@ -108,7 +103,7 @@ class GCSRequestHandler(JsonHTTPRequestHandler):
             self.server.last_client = time.monotonic()  # type: ignore[attr-defined]
             self.reply(204)
         elif path == "/api/models":
-            all_mdls = list(UAVDetector.list_models().keys())
+            all_mdls = list(UAVEyesEngine.list_models().keys())
             ui_mdls = [m for m in all_mdls if m != "yolo26n_coco"]
             if DEFAULT_MODEL in ui_mdls:
                 ui_mdls.remove(DEFAULT_MODEL)
@@ -120,7 +115,7 @@ class GCSRequestHandler(JsonHTTPRequestHandler):
                 "default_reid_arch": DEFAULT_REID_ARCH,
             })
         elif path == "/api/videos":
-            self.reply_json(200, {"videos": list_sample_videos()})
+            self.reply_json(200, {"videos": UAVEyesEngine.list_sample_videos()})
         elif path == "/api/camera":
             self.server.last_client = time.monotonic()  # type: ignore[attr-defined]
             cam_st = worker.get_camera_status()

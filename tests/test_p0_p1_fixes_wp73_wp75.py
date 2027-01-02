@@ -130,7 +130,7 @@ def test_wp75_rtsp_ffmpeg71_mediamtx_stabilizer_dt_and_gmc_safety() -> None:
     assert "timeout;3000000" in src_open and "stimeout;" not in src_open
     assert "max_delay;100000" in src_open and "CAP_PROP_BUFFERSIZE" in src_open
 
-    mtx_path = PROJECT_ROOT / "scripts" / "pi5" / "mediamtx.yml"
+    mtx_path = PROJECT_ROOT / "deploy" / "pi5" / "mediamtx.yml"
     assert b"\r" not in mtx_path.read_bytes()
     mtx = yaml.safe_load(mtx_path.read_text(encoding="utf-8"))
     live = mtx["paths"]["live"]

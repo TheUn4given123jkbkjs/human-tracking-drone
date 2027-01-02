@@ -109,6 +109,21 @@ def test_web_dashboard_end_to_end_mjpeg_and_click_to_lock():
             chunk = resp.read(4096)
             assert b"--frame" in chunk and b"\xff\xd8" in chunk
 
+        # Click-to-Lock hoạt động trực tiếp qua uaveyes ngay cả khi CHƯA kết nối Drone C2
+        dets0 = list(server.worker._last_detections)
+        fw0, fh0 = server.worker._frame_size
+        assert dets0 and fw0 > 0 and fh0 > 0
+        x1, y1, x2, y2 = dets0[0]["bbox"]
+        nx0, ny0 = ((x1 + x2) / 2.0) / fw0, ((y1 + y2) / 2.0) / fh0
+        code, local_lock = post_json("/api/target/click", {"norm_x": nx0, "norm_y": ny0})
+        assert code == 200 and local_lock["ok"] is True
+        assert local_lock["drone"]["connected"] is False
+        assert local_lock["drone"]["locked_target_id"] == dets0[0]["track_id"]
+        assert local_lock["drone"]["fsm_state"] == DroneFlightState.TARGET_LOCKED.value
+        code, local_unlock = post_json("/api/target/unlock", {"reason": "LOCAL_TEST_DONE"})
+        assert code == 200 and local_unlock["ok"] is True
+        assert local_unlock["drone"]["locked_target_id"] is None
+
         code, dconn = post_json("/api/drone/connect", {"mode": "mock"})
         assert code == 200 and dconn["connected"] is True
 
@@ -154,8 +169,8 @@ def test_web_i18n_keys_complete():
 
 
 def test_package_handoff_zip_integrity():
-    """Kiểm chứng scripts/package_handoff.py xuất ZIP hợp lệ và vượt qua testzip()."""
-    from scripts.package_handoff import build_handoff_zip
+    """Kiểm chứng deploy/package_handoff.py xuất ZIP hợp lệ và vượt qua testzip()."""
+    from deploy.package_handoff import build_handoff_zip
 
     tmp_zip = ROOT / "local" / "test_handoff_verify.zip"
     if tmp_zip.exists():

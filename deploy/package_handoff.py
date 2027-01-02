@@ -13,12 +13,13 @@ ROOT = Path(__file__).resolve().parent.parent
 
 INCLUDE_FILES = [
     "README.md",
+    "pyproject.toml",
     "requirements.txt",
     "run.cmd",
     "run",
     "launch_dashboard.py",
     "track_drone.py",
-    "scripts/open_g3.cmd",
+    "deploy/open_g3.cmd",
     "models/yolo26n_seg_uav_v2/weights/best.pt",
     "models/yolo26n_seg_uav/weights/best.pt",
     "models/yolo26n_seg/weights/best.pt",
@@ -29,6 +30,7 @@ INCLUDE_FILES = [
 INCLUDE_DIRS = [
     "configs",
     "src",
+    "uaveyes",
     "web",
 ]
 G3_REQUIRED = ("Goggle 3 LiveView.exe", "Goggle 3 LiveView.dll", "ffmpeg/ffmpeg.exe")
@@ -40,13 +42,9 @@ def build_handoff_zip(output_path: Path, viewer_dir: Path = None, include_viewer
     tmp_path = output_path.with_suffix(".new.zip")
 
     if include_viewer and viewer_dir is None:
-        for candidate in (
-            ROOT / "G3_LiveView",
-            ROOT / "Drone_Dashboard_Ban_Giao" / "Drone_Dashboard" / "G3_LiveView",
-        ):
-            if all((candidate / req).is_file() for req in G3_REQUIRED):
-                viewer_dir = candidate
-                break
+        candidate = ROOT / "G3_LiveView"
+        if all((candidate / req).is_file() for req in G3_REQUIRED):
+            viewer_dir = candidate
 
     if include_viewer and viewer_dir is not None:
         if not all((viewer_dir / req).is_file() for req in G3_REQUIRED):

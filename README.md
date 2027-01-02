@@ -63,7 +63,7 @@ human_tracking_drone/
 │   ├── debug_dashboard.py        # Backend Debug Monitor độc lập (:8767)
 │   ├── visualizer.py / metrics.py / stream_simulator.py
 ├── web/                          # Giao diện Web GCS (index.html, dashboard.js) & Debug (telemetry.html, telemetry.js)
-├── scripts/                      # analyze_bbox_stability.py, package_handoff.py, open_g3.cmd
+├── deploy/                       # Gói triển khai Pi 5 (deploy/pi5/), package_handoff.py, open_g3.cmd
 ├── models/                       # Trọng số chuẩn best.pt (yolo26n_merged, yolo26s_merged, yolo26n_visdrone)
 ├── configs/ & examples/          # Cấu hình dataset & ví dụ custom receiver
 └── tests/                        # 13 bài kiểm thử tự động (test_gcs_app_and_c2, test_cli, test_stream_reconnect)
@@ -124,7 +124,7 @@ Khởi chạy toàn bộ hệ thống (Video AI thời gian thực + Bản đồ
 
 - **Đa nguồn Video trên Web App:** Hỗ trợ thu trực tiếp từ **DJI Goggles 3 LiveView** (`g3`, yêu cầu mở ứng dụng `Goggle 3 LiveView.exe` và bấm *Connect* trước), **Video mẫu (`data/`)**, **Webcam (`0`)** và **Wi-Fi RTSP**, hiển thị mượt qua luồng **MJPEG (`/api/stream`)** kèm tùy chọn bật/tắt `Memory Bank` và ghi hình `H.264`.
 - **Kênh Tín hiệu 2 Chiều Drone (C2) & Click-to-Lock:** Kết nối độc lập qua **Local Mock Drone** (mô phỏng đầy đủ FSM 4 trạng thái & ACK) hoặc **UDP Wi-Fi Drone** (`IP:Port` ESP32/Raspberry Pi, Handshake `PING/PONG`, đo RTT ms, Timeout Retry ACK). Khi đã kết nối C2, **click trực tiếp vào người trên khung video** để khóa mục tiêu (viền Đỏ + tâm ngắm + vector lệch tâm $\Delta x, \Delta y$).
-- **Đóng gói bản bàn giao Portable Windows:** Chạy `python scripts/package_handoff.py` (tùy chọn `--viewer <thư_mục_G3_LiveView>`).
+- **Đóng gói bản bàn giao Portable Windows:** Chạy `python deploy/package_handoff.py` (tùy chọn `--viewer <thư_mục_G3_LiveView>`).
 
 ### 4.1. Cú Pháp CLI Thực Nghiệm (`track_drone.py`)
 

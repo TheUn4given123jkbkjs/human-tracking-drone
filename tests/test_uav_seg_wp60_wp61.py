@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.package_handoff import INCLUDE_FILES, build_handoff_zip
+from deploy.package_handoff import INCLUDE_FILES, build_handoff_zip
 from src.config import DEFAULT_MODEL
 from src.models.detector import UAVDetector
 from src.models.tracker import UAVTracker

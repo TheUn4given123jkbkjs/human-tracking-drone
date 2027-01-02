@@ -20,7 +20,7 @@ from src.views.web_view import create_dashboard_server
 
 
 def _load_pi5_agent_module():
-    agent_path = PROJECT_ROOT / "scripts" / "pi5" / "pi5_uav_agent.py"
+    agent_path = PROJECT_ROOT / "deploy" / "pi5" / "pi5_uav_agent.py"
     spec = importlib.util.spec_from_file_location("pi5_uav_agent", agent_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -155,8 +155,8 @@ def test_stream_probe_model_and_web_api_endpoints() -> None:
 
 
 def test_pi5_deployment_bundle_lf_yaml_and_sloc_limits() -> None:
-    """Đảm bảo gói scripts/pi5/ dùng thuần LF (0 byte CR), YAML hợp lệ và đạt trần SLOC/hàm."""
-    pi5_dir = PROJECT_ROOT / "scripts" / "pi5"
+    """Đảm bảo gói deploy/pi5/ dùng thuần LF (0 byte CR), YAML hợp lệ và đạt trần SLOC/hàm."""
+    pi5_dir = PROJECT_ROOT / "deploy" / "pi5"
     expected = ("mediamtx.yml", "pi5_uav_agent.py", "setup_pi5.sh", "README.md")
     for fname in expected:
         raw = (pi5_dir / fname).read_bytes()

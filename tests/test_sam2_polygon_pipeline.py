@@ -12,45 +12,59 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import cv2
 import numpy as np
+import pytest
 import torch
 
 from src.config import PROJECT_ROOT
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 os.environ.setdefault("YOLO_CONFIG_DIR", str((PROJECT_ROOT / "Ultralytics").resolve()))
 from ultralytics.data.utils import verify_image_label
 from ultralytics.utils.ops import segments2boxes
 
-from scripts.audit_polygon_labels import audit_polygon_vs_bbox_dirs
-from scripts.sam2_gt_to_polygon import (
-    ConversionStats,
-    SAM2PolygonConverter,
-    bbox_iou_xyxy,
-    build_inscribed_polygon,
-    extract_polygon_from_logit_256,
-    format_yolo_seg_lines,
-    is_box_preserving_polygon,
-)
-from scripts.sam2_roi_refiner import (
-    bridge_split_human_contours,
-    build_guided_point_prompts,
-    check_extremity_coverage,
-    compute_core_vs_border_fg_ratio,
-    compute_water_ring_lab_affinity,
-    merge_coco_multipart_mst_jordan,
-    plan_adaptive_roi_tiles,
-)
-from scripts.sam2_verifier_gates import (
-    compute_exclusion_overlap_ratio,
-    compute_foam_glint_ratio,
-    compute_neighbor_bleed_ratio,
-    enhance_dark_for_sam2,
-    has_self_intersection,
-    polygon_solidity,
-    repair_self_intersecting_polygon,
+try:
+    from local.scripts.audit_polygon_labels import audit_polygon_vs_bbox_dirs
+    from local.scripts.sam2_gt_to_polygon import (
+        ConversionStats,
+        SAM2PolygonConverter,
+        bbox_iou_xyxy,
+        build_inscribed_polygon,
+        extract_polygon_from_logit_256,
+        format_yolo_seg_lines,
+        is_box_preserving_polygon,
+    )
+    from local.scripts.sam2_roi_refiner import (
+        bridge_split_human_contours,
+        build_guided_point_prompts,
+        check_extremity_coverage,
+        compute_core_vs_border_fg_ratio,
+        compute_water_ring_lab_affinity,
+        merge_coco_multipart_mst_jordan,
+        plan_adaptive_roi_tiles,
+    )
+    from local.scripts.sam2_verifier_gates import (
+        compute_exclusion_overlap_ratio,
+        compute_foam_glint_ratio,
+        compute_neighbor_bleed_ratio,
+        enhance_dark_for_sam2,
+        has_self_intersection,
+        polygon_solidity,
+        repair_self_intersecting_polygon,
+    )
+    _HAS_OFFLINE_SAM2_SCRIPTS = True
+except ImportError:
+    _HAS_OFFLINE_SAM2_SCRIPTS = False
+
+_SKIP_NO_LOCAL_SAM2 = pytest.mark.skipif(
+    not _HAS_OFFLINE_SAM2_SCRIPTS,
+    reason="Offline SAM2 data scripts reside in local/scripts/ (gitignored).",
 )
 from src.models.reid.crop_quality import compute_crop_quality
 from src.models.tracker import UAVTracker
@@ -81,6 +95,7 @@ def test_segment26_binary_uint8_mask_vis_ratio_not_divided_by_255() -> None:
     assert q_score >= 0.45, f"q_score bị ép thấp sai do vis_ratio={vis_ratios[0]}: {q_score}"
 
 
+@_SKIP_NO_LOCAL_SAM2
 def test_inscribed_polygon_preserves_exact_gt_bbox_and_ultralytics_format(tmp_path: Path) -> None:
     """`build_inscribed_polygon` phải cho `segments2boxes` khớp GT BBox 100% và qua cổng `verify_image_label`."""
     gt_xyxy = np.array([0.20, 0.30, 0.36, 0.62], dtype=np.float32)
@@ -104,6 +119,7 @@ def test_inscribed_polygon_preserves_exact_gt_bbox_and_ultralytics_format(tmp_pa
     assert len(lb) == 1 and len(segments) == 1 and segments[0].shape[0] >= 12
 
 
+@_SKIP_NO_LOCAL_SAM2
 def test_converter_clamps_neighbor_bleed_and_preserves_100pct_gt_boxes(tmp_path: Path) -> None:
     """Kiểm chứng bộ chuyển đổi bảo toàn 100% nhãn GT, kẹp biên `GT+4%`, nhận diện bóng người cong `V >= 6` & bác bỏ mặt nạ hỏng."""
     img = np.full((1080, 1920, 3), 120, dtype=np.uint8)
@@ -156,6 +172,7 @@ def test_converter_clamps_neighbor_bleed_and_preserves_100pct_gt_boxes(tmp_path:
         assert len(toks) >= 9 and (len(toks) % 2 == 1)
 
 
+@_SKIP_NO_LOCAL_SAM2
 def test_box_preserving_gate_rejects_half_torso_truncation_and_auditor_verifies_dataset(tmp_path: Path) -> None:
     """Chặn mặt nạ cụt chân / hộp 4 đỉnh và kiểm chứng `audit_polygon_vs_bbox_dirs` cùng ngưỡng sàn theo tầng."""
     gt_box = np.array([0.40, 0.20, 0.50, 0.60], dtype=np.float32)
@@ -206,6 +223,7 @@ def test_box_preserving_gate_rejects_half_torso_truncation_and_auditor_verifies_
     assert rep_all_fb["sam_vs_fallback"]["sam_eligible_accept_pct"] == 0.0
 
 
+@_SKIP_NO_LOCAL_SAM2
 def test_wp64_topology_solidity_neighbor_bleed_water_glint_and_dark_clahe(tmp_path: Path) -> None:
     """Kiểm chứng toàn diện 5 cổng Verifier mới của `WP64.1` & `WP64.2`."""
     gt_box = np.array([0.20, 0.20, 0.40, 0.60], dtype=np.float32)
@@ -283,6 +301,7 @@ def test_wp64_topology_solidity_neighbor_bleed_water_glint_and_dark_clahe(tmp_pa
     assert float(enh_img.mean()) > float(dark_img.mean()) + 20.0
 
 
+@_SKIP_NO_LOCAL_SAM2
 def test_wp64_v3_mst_jordan_roi_tiles_extremity_and_zero_fb12_quarantine(tmp_path: Path) -> None:
     """Kiểm chứng toàn bộ nâng cấp Verifier v3: MST Jordan-Ribbon COCO, ROI Tiles, 4-edge extremity, chống đảo nền, 0% FB12."""
     # 1. MST 4px Jordan-Ribbon hợp nhất người COCO bị ô che tách 2 mảnh rời mà không tự cắt

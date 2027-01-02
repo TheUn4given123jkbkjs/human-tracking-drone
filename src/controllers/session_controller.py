@@ -2,9 +2,8 @@
 Tầng Controller — Điều phối Phiên Đa Luồng & Kênh C2 (`GCSSessionController`).
 
 Quản lý vòng đời luồng camera/video nền, Frame Hold, C2 2 chiều (Mock / UDP) và Click-to-Lock
-bằng cách điều khiển trực tiếp `TrackingWorkflow`.
-Tuyệt đối KHÔNG phụ thuộc `http.server`, `webbrowser`, `matplotlib` hay `src.views.*` —
-nhận các bộ vẽ/nén khung hình tùy chọn từ tầng View qua Dependency Injection.
+hoàn toàn thông qua thư viện công khai `uaveyes` (`UAVEyesEngine` & `UAVEyesConfig`),
+KHÔNG gọi thẳng lõi AI nội bộ (`TrackingWorkflow`, `UAVDetector`, `UAVTracker`).
 """
 
 from __future__ import annotations
@@ -25,12 +24,11 @@ from src.controllers.session_helpers import (
     build_no_target_lock_response,
     build_not_connected_lock_response,
     build_starting_status_update,
-    build_workflow_config,
+    build_uaveyes_config,
     normalize_session_config,
 )
-from src.controllers.tracking_workflow import TrackingStepResult, TrackingWorkflow
 from src.models.c2 import BaseDroneLink, DroneFlightState, DroneLinkFactory
-from src.models.tracker import UAVTracker
+from uaveyes import UAVEyesEngine
 
 
 class GCSSessionController:
@@ -60,8 +58,7 @@ class GCSSessionController:
         self._last_detections: List[Dict[str, Any]] = []
         self._frame_size: Tuple[int, int] = (0, 0)
 
-        self._workflow: Optional[TrackingWorkflow] = None
-        self._tracker: Optional[UAVTracker] = None
+        self._engine: Optional[UAVEyesEngine] = None
         self._drone_link: Optional[BaseDroneLink] = None
         self._telemetry_sink: Any = None
 
@@ -71,9 +68,9 @@ class GCSSessionController:
     def attach_telemetry_sink(self, sink: Any) -> None:
         with self._lock:
             self._telemetry_sink = sink
-            wf = self._workflow
-        if wf is not None:
-            wf.attach_telemetry_sink(sink)
+            eng = self._engine
+        if eng is not None:
+            eng.attach_telemetry_sink(sink)
 
     def start_camera(self, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         with self._lifecycle_lock:
@@ -110,8 +107,7 @@ class GCSSessionController:
             t.join(timeout=4.0)
         with self._lock:
             self._thread = None
-            self._workflow = None
-            self._tracker = None
+            self._engine = None
             self._last_detections = []
             link = self._drone_link
             self._status.update(build_idle_status_update())
@@ -165,7 +161,7 @@ class GCSSessionController:
 
     def _handle_hold_step(
         self,
-        step: TrackingStepResult,
+        step: Any,
         hold_renderer: Any,
         jpeg_encoder: Any,
         pub_fn: Callable[[str, Optional[bytes], Dict[str, Any]], None],
@@ -190,7 +186,7 @@ class GCSSessionController:
                 pub_fn(step.state, None, msg)
 
     def _update_live_status(
-        self, step: TrackingStepResult, stop_event: threading.Event, run_gen: int
+        self, step: Any, stop_event: threading.Event, run_gen: int
     ) -> None:
         updates, frame_size = build_live_status_update(step)
         with self._lock:
@@ -200,15 +196,15 @@ class GCSSessionController:
             self._last_detections = step.detections_meta
             self._frame_size = frame_size
 
-    def _build_session_workflow(
+    def _build_session_engine(
         self, cfg: Dict[str, Any], pub_fn: Callable[[str, Optional[bytes], Dict[str, Any]], None]
-    ) -> Tuple[TrackingWorkflow, Any, Any]:
+    ) -> Tuple[UAVEyesEngine, Any, Any, Any, Any]:
         frame_renderer = self._frame_renderer_factory() if self._frame_renderer_factory is not None else None
         hold_renderer = self._hold_renderer_factory() if self._hold_renderer_factory is not None else None
         jpeg_encoder = self._jpeg_encoder_factory(pub_fn) if self._jpeg_encoder_factory is not None else None
         encode_state = {"first": False, "last_ts": 0.0}
 
-        def _submit_live_jpeg(rendered: np.ndarray, _step: TrackingStepResult) -> float:
+        def _submit_live_jpeg(rendered: np.ndarray, _step: Any) -> float:
             if jpeg_encoder is None:
                 return 0.0
             t0 = time.perf_counter()
@@ -218,40 +214,45 @@ class GCSSessionController:
                 encode_state["last_ts"] = t0
             return (time.perf_counter() - t0) * 1000.0
 
-        workflow = TrackingWorkflow(
-            config=build_workflow_config(cfg),
-            frame_renderer=frame_renderer.render if frame_renderer is not None else None,
-            frame_publisher=_submit_live_jpeg if jpeg_encoder is not None else None,
-            on_loop_reset=frame_renderer.reset if (frame_renderer is not None and hasattr(frame_renderer, "reset")) else None,
-        )
-        return workflow, hold_renderer, jpeg_encoder
+        engine = UAVEyesEngine(build_uaveyes_config(cfg))
+        return engine, frame_renderer, hold_renderer, jpeg_encoder, (_submit_live_jpeg if jpeg_encoder is not None else None)
 
     def _run_loop(self, cfg: Dict[str, Any], stop_event: threading.Event, run_gen: int) -> None:
-        workflow: Optional[TrackingWorkflow] = None
+        engine: Optional[UAVEyesEngine] = None
         jpeg_encoder: Any = None
 
         def _pub(state: str, jpeg_bytes: Optional[bytes], updates: Dict[str, Any]) -> None:
             self._publish_frame(state, jpeg_bytes, updates, run_gen=run_gen, stop_event=stop_event)
 
         try:
-            workflow, hold_renderer, jpeg_encoder = self._build_session_workflow(cfg, _pub)
+            engine, frame_renderer, hold_renderer, jpeg_encoder, publisher = self._build_session_engine(cfg, _pub)
             hold_throttle: Dict[str, Any] = {}
             with self._lock:
-                workflow.attach_telemetry_sink(self._telemetry_sink)
-                workflow.attach_drone_link(self._drone_link)
+                sink, link = self._telemetry_sink, self._drone_link
 
-            if not workflow.open():
-                _pub(workflow.open_error_state or "error", None, {"message": workflow.open_error_message})
+            opened = engine.open_stream(
+                cfg["source"],
+                stream_type=cfg["source_type"],
+                record=bool(cfg.get("record", False)),
+                loop_file=True,
+                pace_file_fps=True,
+                frame_renderer=frame_renderer.render if frame_renderer is not None else None,
+                frame_publisher=publisher,
+                on_loop_reset=frame_renderer.reset if (frame_renderer is not None and hasattr(frame_renderer, "reset")) else None,
+                telemetry_sink=sink,
+                drone_link=link,
+            )
+            if not opened:
+                _pub(engine.open_error_state or "error", None, {"message": engine.open_error_message})
                 return
             with self._lock:
                 if stop_event.is_set() or run_gen != self._run_gen:
                     return
-                self._workflow = workflow
-                self._tracker = workflow.tracker
-                if self._drone_link is not None and workflow.tracker is not None:
-                    self._drone_link.attach_memory_bank(workflow.tracker.memory_bank)
+                self._engine = engine
+                if self._drone_link is not None:
+                    self._drone_link.attach_memory_bank(engine.get_memory_bank())
 
-            for step in workflow.iter_steps(stop_event=stop_event):
+            for step in engine.iter_stream_steps(stop_event=stop_event):
                 if step.hold_elapsed_sec > 0.0:
                     self._handle_hold_step(step, hold_renderer, jpeg_encoder, _pub, hold_throttle)
                 else:
@@ -267,8 +268,8 @@ class GCSSessionController:
         finally:
             with self._lock:
                 is_current = (run_gen == self._run_gen)
-            if workflow is not None:
-                workflow.close(notify_telemetry=is_current)
+            if engine is not None:
+                engine.close(notify_telemetry=is_current)
             if jpeg_encoder is not None:
                 try:
                     jpeg_encoder.close()
@@ -294,8 +295,8 @@ class GCSSessionController:
         with self._drone_lock:
             self.disconnect_drone()
             with self._lock:
-                mem = self._tracker.memory_bank if self._tracker is not None else None
-                wf = self._workflow
+                eng = self._engine
+                mem = eng.get_memory_bank() if eng is not None else None
             link = DroneLinkFactory.create(mode=mode, host=host, port=port, memory_bank=mem)
             res = link.connect()
             active_link = link if res.get("connected") else None
@@ -303,21 +304,21 @@ class GCSSessionController:
                 self._drone_link = active_link
                 self._status["locked_id"] = None
                 self._status["fsm_state"] = link.fsm_state if active_link else DroneFlightState.SEARCH_ALL_IDS.value
-            if wf is not None:
-                wf.attach_drone_link(active_link)
+            if eng is not None:
+                eng.attach_drone_link(active_link)
             res["status"] = link.get_status()
             return res
 
     def disconnect_drone(self) -> Dict[str, Any]:
         with self._lock:
             link = self._drone_link
-            wf = self._workflow
+            eng = self._engine
             self._drone_link = None
             self._status["locked_id"] = None
             self._status["fsm_state"] = DroneFlightState.SEARCH_ALL_IDS.value
             self._status["center_offset"] = None
-        if wf is not None:
-            wf.attach_drone_link(None)
+        if eng is not None:
+            eng.attach_drone_link(None)
         if link is not None:
             link.disconnect()
         return self.get_drone_status()
@@ -339,15 +340,23 @@ class GCSSessionController:
     def get_drone_status(self) -> Dict[str, Any]:
         with self._lock:
             link = self._drone_link
+            locked_id = self._status.get("locked_id")
+            fsm_state = self._status.get("fsm_state")
+            center_offset = self._status.get("center_offset")
         if link is None:
-            return build_disconnected_drone_status()
+            st = build_disconnected_drone_status()
+            if locked_id is not None:
+                st["locked_target_id"] = locked_id
+                st["fsm_state"] = fsm_state or DroneFlightState.TARGET_LOCKED.value
+                st["center_offset"] = center_offset
+            return st
         return link.get_status()
 
     def _find_target_at_norm_point(self, norm_x: float, norm_y: float) -> Optional[int]:
         with self._lock:
-            wf = self._workflow
-        if wf is not None:
-            return wf.find_target_at_norm_point(norm_x, norm_y)
+            eng = self._engine
+        if eng is not None:
+            return eng.find_target_at(norm_x, norm_y)
         return None
 
     def lock_target_by_click(
@@ -355,8 +364,7 @@ class GCSSessionController:
     ) -> Dict[str, Any]:
         with self._lock:
             link = self._drone_link
-        if link is None or not link.connected:
-            return build_not_connected_lock_response()
+            eng = self._engine
         tid = (
             int(target_id)
             if target_id is not None
@@ -364,24 +372,51 @@ class GCSSessionController:
         )
         if tid is None:
             return build_no_target_lock_response()
-        ack = link.send_lock_target(tid)
+        if link is not None and link.connected:
+            ack = link.send_lock_target(tid)
+            with self._lock:
+                if ack.status == "ACK_OK":
+                    self._status["locked_id"] = ack.locked_target_id
+                    self._status["fsm_state"] = link.fsm_state
+            return {"ok": ack.status == "ACK_OK", "ack": ack.to_dict(), "drone": link.get_status()}
+        if eng is None:
+            return build_not_connected_lock_response()
+        res = eng.lock(tid)
         with self._lock:
-            if ack.status == "ACK_OK":
-                self._status["locked_id"] = ack.locked_target_id
-                self._status["fsm_state"] = link.fsm_state
-        return {"ok": ack.status == "ACK_OK", "ack": ack.to_dict(), "drone": link.get_status()}
+            if res.ok:
+                self._status["locked_id"] = res.locked_id
+                self._status["fsm_state"] = DroneFlightState.TARGET_LOCKED.value
+        ack_dict = {
+            "status": "ACK_OK" if res.ok else res.status,
+            "locked_target_id": res.locked_id,
+            "message": res.message or (f"Đã khóa mục tiêu #{res.locked_id} (uaveyes)" if res.ok else "Không khóa được mục tiêu."),
+        }
+        return {"ok": bool(res.ok), "ack": ack_dict, "drone": self.get_drone_status()}
 
     def unlock_target(self, reason: str = "USER_UNLOCK") -> Dict[str, Any]:
         with self._lock:
             link = self._drone_link
-        if link is None or not link.connected:
-            return {"ok": True, "message": "Không có mục tiêu đang khóa.", "drone": self.get_drone_status()}
-        ack = link.send_unlock_target(reason=reason)
+            eng = self._engine
+        if link is not None and link.connected:
+            ack = link.send_unlock_target(reason=reason)
+            with self._lock:
+                self._status["locked_id"] = None
+                self._status["fsm_state"] = link.fsm_state
+                self._status["center_offset"] = None
+            return {"ok": ack.status == "ACK_OK", "ack": ack.to_dict(), "drone": link.get_status()}
+        msg = "Đã hủy khóa mục tiêu."
+        if eng is not None:
+            res = eng.unlock(reason=reason)
+            msg = res.message or msg
         with self._lock:
             self._status["locked_id"] = None
-            self._status["fsm_state"] = link.fsm_state
+            self._status["fsm_state"] = DroneFlightState.SEARCH_ALL_IDS.value
             self._status["center_offset"] = None
-        return {"ok": ack.status == "ACK_OK", "ack": ack.to_dict(), "drone": link.get_status()}
+        return {
+            "ok": True,
+            "ack": {"status": "ACK_OK", "locked_target_id": None, "message": msg},
+            "drone": self.get_drone_status(),
+        }
 
     def shutdown(self) -> None:
         self.stop_camera()

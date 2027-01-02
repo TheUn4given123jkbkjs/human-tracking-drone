@@ -35,4 +35,7 @@ all = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["uaveyes*", "src*"]
-exclude = ["tests*", "scripts*", "local*", "outputs*", "benchmarks*"]
+exclude = ["tests*", "deploy*", "local*", "outputs*", "benchmarks*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

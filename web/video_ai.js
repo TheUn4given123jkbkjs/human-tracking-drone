@@ -1,4 +1,4 @@
-(function () {
+  (function () {
 'use strict';
 
 const GCS = window.GCS;
@@ -408,11 +408,6 @@ function computeClickNormCoords(ev, img) {
 
 $('video').addEventListener('click', async ev => {
   if (state.mode !== 'live' || state.cameraState !== 'live') return;
-  if (!state.droneStatus.connected) {
-    $('notice').textContent = t('c2NeedConnect');
-    if (GCS.openDroneConnModal) GCS.openDroneConnModal();
-    return;
-  }
   const coords = computeClickNormCoords(ev, $('video'));
   if (!coords) return;
   try {
