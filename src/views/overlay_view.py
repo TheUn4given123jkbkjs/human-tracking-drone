@@ -128,9 +128,11 @@ class TrackingVisualizer:
 
         for det in detections:
             track_id = int(det["track_id"])
+            conf = float(det.get("conf", 0.0))
+            if track_id < 0 and conf < 0.65:
+                continue
             active_ids.append(track_id)
             x1, y1, x2, y2 = map(int, det["bbox"])
-            conf = float(det.get("conf", 0.0))
             is_ff = bool(det.get("is_forward_fill", False))
             hold_ratio = max(0.0, min(1.0, float(det.get("hold_ratio", 0.0))))
             cx, cy = (x1 + x2) // 2, (y1 + y2) // 2

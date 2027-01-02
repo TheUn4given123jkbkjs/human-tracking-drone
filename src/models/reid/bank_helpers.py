@@ -32,7 +32,9 @@ def init_bank_mutable_state(mb: Any) -> None:
     mb._lock_anchor_protos: List[np.ndarray] = []
     mb._lock_post_overlap_watch: int = 0
     mb._lock_swap_streak: Dict[int, int] = {}
+    mb._vip_reentry_streak: Dict[int, int] = {}
     mb.total_lock_swap_recoveries: int = 0
+    mb.total_vip_fast_recoveries: int = 0
 
     mb.reacquired_events: deque = deque(maxlen=2000)
     mb.last_frame_events: List[Dict[str, Any]] = []
@@ -86,6 +88,7 @@ def lock_bank_target(mb: Any, target_id: int) -> bool:
         tr.tentative_reid_active = False
         mb._lock_anchor_protos.clear()
         mb._lock_swap_streak.clear()
+        mb._vip_reentry_streak.clear()
         mb._lock_post_overlap_watch = 0
         refresh_lock_anchors_from_track(mb._lock_anchor_protos, tr)
         print(f"[*] [MemoryBank] ĐÃ KHÓA MỤC TIÊU ({pool_name}): ID #{canonical_id} (anchors={len(mb._lock_anchor_protos)})")
@@ -107,6 +110,7 @@ def unlock_bank_target(mb: Any) -> None:
         mb.mode = "all"
     mb._lock_anchor_protos.clear()
     mb._lock_swap_streak.clear()
+    mb._vip_reentry_streak.clear()
     mb._lock_post_overlap_watch = 0
 
 

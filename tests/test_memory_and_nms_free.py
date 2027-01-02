@@ -139,7 +139,7 @@ def test_multi_prototype_bank_and_anti_pingpong():
     for x0 in (150, 570):
         frame[150:250, x0 : x0 + 80] = (30, 30, 30)
         frame[250:320, x0 : x0 + 80] = (230, 230, 230)
-    bank = AppearanceMemoryBank(max_lost_sec=10.0)
+    bank = AppearanceMemoryBank(max_lost_sec=10.0, new_track_init_frames=1)
     bank.process_frame(frame, 1, [{"raw_id": 1, "bbox": (150, 150, 230, 320), "conf": 0.9}], dt=0.05)
     for fi in range(2, 22):
         bank.process_frame(frame, fi, [], dt=0.05)
@@ -199,7 +199,7 @@ def test_wp32_wp33_nms_free_end2end_memory_integrity_and_botsort_gmc():
     f_red = np.full((360, 640, 3), 210, dtype=np.uint8)
     f_red[80:280, 120:220] = (20, 30, 230)
 
-    bank = AppearanceMemoryBank(max_lost_sec=10.0, similarity_thresh=0.95, partial_sim_thresh=0.95)
+    bank = AppearanceMemoryBank(max_lost_sec=10.0, similarity_thresh=0.95, partial_sim_thresh=0.95, new_track_init_frames=1)
     o1 = bank.process_frame(f_blue, 1, [{"raw_id": 7, "bbox": (120, 80, 220, 280), "conf": 0.9}], dt=0.04)
     assert o1[0]["track_id"] == 1
     bank.process_frame(f_blue, 2, [], dt=0.5)

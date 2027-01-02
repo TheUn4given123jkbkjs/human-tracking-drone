@@ -93,6 +93,7 @@ DEFAULT_TENTATIVE_MAX_FRAMES = 8   # Trần chờ tối đa (frame) cho tracklet
 DEFAULT_AMBIGUITY_MARGIN = 0.05    # Biên chênh lệch tối thiểu (best - second_best) khi nhiều lost cạnh tranh
 DEFAULT_LOCK_FOCUS_MODE = "focused"  # "focused" (cắt tải người lạ xa >2.5*L khi khóa) | "full_crowd" (giữ MOT toàn cảnh)
 VALID_LOCK_FOCUS_MODES = ("focused", "full_crowd")
+DEFAULT_NEW_TRACK_INIT_FRAMES = 3    # Số frame thử việc toàn cục trước khi cấp canonical ID mới (Issue #3)
 
 # CWD-Safe Asset Resolution (an toàn khi gọi từ thư mục dự án khác sau pip install)
 _TRACKER_YAML_MAP: Dict[str, Tuple[str, str]] = {
@@ -185,12 +186,13 @@ class ReIDConfig:
     update_interval: int = DEFAULT_REID_UPDATE_INTERVAL
     max_prototypes: int = DEFAULT_MAX_PROTOTYPES
     lock_focus_mode: str = DEFAULT_LOCK_FOCUS_MODE
+    new_track_init_frames: int = DEFAULT_NEW_TRACK_INIT_FRAMES
 
     def __post_init__(self) -> None:
         if float(self.max_lost_sec) < 0.0 or float(self.locked_lost_sec) < 0.0:
             raise ValueError("max_lost_sec và locked_lost_sec phải >= 0")
-        if int(self.update_interval) < 1 or int(self.max_prototypes) < 1:
-            raise ValueError("update_interval và max_prototypes phải >= 1")
+        if int(self.update_interval) < 1 or int(self.max_prototypes) < 1 or int(self.new_track_init_frames) < 1:
+            raise ValueError("update_interval, max_prototypes và new_track_init_frames phải >= 1")
         if str(self.backend).strip().lower() not in ("hybrid", "osnet", "hsv_legacy"):
             raise ValueError(f"ReID backend không hợp lệ: {self.backend!r}")
         if str(self.attention_mode).strip().lower() not in ("mini_attn", "legacy_top2"):
@@ -221,7 +223,7 @@ _SHORTHAND_ROUTES: Dict[str, Tuple[str, str]] = {
     **{k: ("detector", k) for k in ("model", "conf", "iou", "imgsz", "device", "use_fp16", "end2end", "models_dir")},
     "use_memory": ("reid", "enabled"), "reid_enabled": ("reid", "enabled"),
     "reid_backend": ("reid", "backend"), "reid_arch": ("reid", "arch"), "reid_update_interval": ("reid", "update_interval"),
-    **{k: ("reid", k) for k in ("attention_mode", "max_lost_sec", "locked_lost_sec", "update_interval", "max_prototypes", "lock_focus_mode")},
+    **{k: ("reid", k) for k in ("attention_mode", "max_lost_sec", "locked_lost_sec", "update_interval", "max_prototypes", "lock_focus_mode", "new_track_init_frames")},
     "use_stabilizer": ("stabilizer", "enabled"), "stabilizer_enabled": ("stabilizer", "enabled"),
     **{k: ("stabilizer", k) for k in ("min_cutoff", "beta", "max_hold_sec", "occluded_hold_sec", "locked_hold_sec", "hold_drift_frames")},
 }

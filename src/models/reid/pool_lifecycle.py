@@ -22,6 +22,7 @@ from src.models.reid.matcher import (
     solve_hungarian_reid,
 )
 from src.models.reid.prototype_gallery import TrackMemory
+from src.models.reid.vip_and_probation import is_nested_in_active_track
 
 __all__ = [
     "_commit_shadow_bridge",
@@ -100,10 +101,11 @@ def _commit_tentative_match(
     current_ids.discard(prov_cid)
     reacq.exited_border = reacq.exited_by_camera_pan = reacq.tentative_reid_active = False
     reacq.tentative_clean_feats.clear()
+    allow_upd = bool((not prov_tr.recent_border_clip) and getattr(mb, "last_pan_mag", 0.0) <= 25.0)
     p_ev = reacq.update(
-        q_vec, prov_tr.last_bbox, frame_idx, allow_feature_update=(getattr(mb, "last_pan_mag", 0.0) <= 25.0), slicing_mode=reacq.slicing_mode,
-        other_active_max_sim=mb._max_other_active_sim(lost_id, q_vec, slicing_mode=reacq.slicing_mode),
-        inter_margin=mb.proto_inter_margin, quality_score=avg_q, is_border_clipped=False, head_anchor=prov_tr.last_head_anchor,
+        q_vec if allow_upd else None, prov_tr.last_bbox, frame_idx, allow_feature_update=allow_upd, slicing_mode=reacq.slicing_mode,
+        other_active_max_sim=mb._max_other_active_sim(lost_id, q_vec, slicing_mode=reacq.slicing_mode) if allow_upd else 0.0,
+        inter_margin=mb.proto_inter_margin, quality_score=avg_q, is_border_clipped=bool(prov_tr.recent_border_clip), head_anchor=prov_tr.last_head_anchor,
     )
     if p_ev is not None:
         frame_events.append(p_ev)
@@ -218,11 +220,16 @@ def spawn_unmatched_tracks(
         raw_id, bbox = cand["raw_id"], cand["bbox"]
         feat_init = None if cand["from_unmasked_cache"] else cand["feat"]
         has_waiting = bool(mb.lost_tracks) or any(d > 0 for d in mb.dormant_tracks) or bool(getattr(getattr(mb, "consolidator", None), "cold_archive", None))
-        use_provisional = bool(
-            (not getattr(mb, "is_focused_lock_active", lambda: False)())
+        is_nested = is_nested_in_active_track(mb, bbox)
+        focused_active = bool(getattr(mb, "is_focused_lock_active", lambda: False)())
+        use_tentative_reid = bool(
+            (not focused_active)
             and has_waiting
             and ((idx_pos in defer_to_tentative) or float(getattr(mb, "last_pan_mag", 0.0)) > 25.0 or (not mb.lost_tracks and (cand["is_border_clipped"] or not cand["is_clean"])))
         )
+        opening_exempt = bool(frame_idx == 1 and float(cand["conf"]) >= 0.75 and (not is_nested))
+        use_probation = bool(is_nested or ((not opening_exempt) and int(getattr(mb, "new_track_init_frames", 1)) > 1))
+        use_provisional = bool(use_tentative_reid or use_probation)
 
         if use_provisional:
             assigned_id = mb._next_provisional_id
@@ -246,7 +253,7 @@ def spawn_unmatched_tracks(
         new_tr.recent_border_clip = bool(cand["is_border_clipped"])
         if cand.get("head_anchor") is not None:
             new_tr.last_head_anchor = cand["head_anchor"]
-        if use_provisional:
+        if use_tentative_reid:
             new_tr.tentative_reid_active = new_tr.was_tentative = True
             new_tr.tentative_raw_id = raw_id
             if cand["is_clean"] and feat_init is not None and feat_init.size > 0:
@@ -256,6 +263,8 @@ def spawn_unmatched_tracks(
                 "type": "TENTATIVE_WAIT", "f": frame_idx, "raw_id": raw_id, "track_id": assigned_id,
                 "detail": f"Tạm giữ {assigned_id} (raw#{raw_id}) chờ {mb.tentative_min_clean}f sạch trước khi đối khớp {n_wait} track lost/dormant",
             })
+        elif use_provisional:
+            new_tr.tentative_raw_id = raw_id
         else:
             frame_events.append({
                 "type": "NEW_ID", "f": frame_idx, "raw_id": raw_id, "track_id": assigned_id, "anchor_frame": frame_idx,

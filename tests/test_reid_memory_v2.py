@@ -159,6 +159,7 @@ def test_border_exit_disables_doorway_hijack_and_tentative_confirms_correct_id()
         border_exit_no_prox_sec=1.5,
         tentative_min_clean=3,
         ambiguity_margin=0.06,
+        new_track_init_frames=1,
     )
     dt = 0.1  # 10 FPS giả lập cho gọn bước thời gian
 

@@ -15,6 +15,7 @@ from src.models.reid.crop_quality import (
     compute_head_anchor,
     is_large_border_safe_foreground,
 )
+from src.models.reid.vip_and_probation import is_border_query_safe
 from src.models.reid.features import AppearanceFeatureExtractor
 from src.models.reid.prototype_gallery import TrackMemory
 
@@ -74,8 +75,13 @@ def should_extract_active(
         return bool((not ema_locked) and is_clean and len(track.prototypes) == 0)
 
     has_cold = bool(getattr(getattr(mb, "consolidator", None), "cold_archive", None))
-    if track.tentative_reid_active and is_clean and (len(mb.lost_tracks) > 0 or len(mb.dormant_tracks) > 0 or has_cold):
+    if cid < 0 and getattr(mb, "is_locked_target_waiting", lambda: False)():
         return True
+    if track.tentative_reid_active and (len(mb.lost_tracks) > 0 or len(mb.dormant_tracks) > 0 or has_cold):
+        if is_clean:
+            return True
+        if bbox is not None and not is_interacting:
+            return True
     if ema_locked:
         return False
     if not mb.adaptive_extraction:
@@ -153,6 +159,42 @@ def _evaluate_quality_and_ema(
     return q_score, is_clipped, is_clean, ema_scale, mask_for_extract, bool(mask_dynamic_ok and is_clean)
 
 
+def _decide_extraction_need(
+    mb: Any,
+    frame_hw: Tuple[int, int],
+    frame_idx: int,
+    cid: int,
+    is_active_win: bool,
+    bbox: Tuple[int, int, int, int],
+    conf: float,
+    is_clipped: bool,
+    is_clean: bool,
+    is_interacting: bool,
+    cand_mode: str,
+) -> Tuple[bool, bool, str]:
+    if is_active_win:
+        tr = mb.active_tracks[cid]
+        ema_locked = (not is_clean) and (tr.mean_feature.size > 0)
+        border_q_ok = bool(
+            cid < 0 and tr.tentative_reid_active and is_clipped
+            and is_border_query_safe(frame_hw, bbox, conf, is_interacting)
+        )
+        need_extract = (
+            (cid < 0 and getattr(mb, "is_locked_target_waiting", lambda: False)() and conf >= 0.45)
+            or border_q_ok
+            or should_extract_active(
+                mb, cid, tr, frame_idx, is_clean, ema_locked, bbox=bbox, is_interacting=is_interacting
+            )
+        )
+        extract_mode = "unified" if mb.extractor.uses_deep_embedding else (tr.slicing_mode if tr.hits >= 3 else cand_mode)
+        return ema_locked, need_extract, extract_mode
+    if getattr(mb, "is_focused_lock_active", lambda: False)():
+        return False, is_near_locked_target(mb, bbox, radius_scale=2.5), cand_mode
+    if getattr(mb, "is_locked_target_waiting", lambda: False)() and conf >= 0.45:
+        return False, True, cand_mode
+    return False, not (is_clipped and len(mb.lost_tracks) > 0 and len(mb.dormant_tracks) == 0), cand_mode
+
+
 def _build_single_candidate(
     mb: Any,
     frame: np.ndarray,
@@ -176,20 +218,9 @@ def _build_single_candidate(
     )
 
     cand_mode = mb.extractor.infer_slicing_mode(bbox)
-    ema_locked = False
-    if is_active_win:
-        tr = mb.active_tracks[cid]
-        ema_locked = (not is_clean) and (tr.mean_feature.size > 0)
-        need_extract = should_extract_active(
-            mb, cid, tr, frame_idx, is_clean, ema_locked, bbox=bbox, is_interacting=is_interacting
-        )
-        extract_mode = "unified" if mb.extractor.uses_deep_embedding else (tr.slicing_mode if tr.hits >= 3 else cand_mode)
-    else:
-        if getattr(mb, "is_focused_lock_active", lambda: False)():
-            need_extract = is_near_locked_target(mb, bbox, radius_scale=2.5)
-        else:
-            need_extract = not (is_clipped and len(mb.lost_tracks) > 0 and len(mb.dormant_tracks) == 0)
-        extract_mode = cand_mode
+    ema_locked, need_extract, extract_mode = _decide_extraction_need(
+        mb, frame.shape[:2], frame_idx, cid, is_active_win, bbox, conf, is_clipped, is_clean, is_interacting, cand_mode
+    )
 
     pre_vec = None
     from_unmasked_cache = False
