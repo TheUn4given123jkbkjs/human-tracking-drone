@@ -10,6 +10,7 @@ from src.models.c2.discovery import (
 )
 from src.models.c2.protocol import (
     DroneFlightState,
+    LockFSMCore,
     LockTargetAck,
     LockTargetCommand,
     TargetMissionController,
@@ -28,6 +29,7 @@ __all__ = [
     "DroneFlightState",
     "DroneLinkFactory",
     "LocalMockDroneLink",
+    "LockFSMCore",
     "LockTargetAck",
     "LockTargetCommand",
     "TargetMissionController",

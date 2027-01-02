@@ -14,12 +14,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from src.config import (
-    DEFAULT_CONF, DEFAULT_DEVICE, DEFAULT_END2END, DEFAULT_IMGSZ, DEFAULT_IOU,
+    DEFAULT_COAST_TIMEOUT_SEC, DEFAULT_CONF, DEFAULT_DEVICE, DEFAULT_END2END, DEFAULT_IMGSZ, DEFAULT_IOU,
     DEFAULT_LOCK_FOCUS_MODE, DEFAULT_MAX_PROTOTYPES, DEFAULT_MODEL,
     DEFAULT_NEW_TRACK_INIT_FRAMES, DEFAULT_REID_ARCH, DEFAULT_TRACKER,
     PROJECT_ROOT, PipelineConfig,
 )
-from src.models.c2 import BaseDroneLink, DroneFlightState
+from src.models.c2 import BaseDroneLink, DroneFlightState, LockFSMCore
 
 DATA_DIR = PROJECT_ROOT / "data"
 
@@ -70,26 +70,35 @@ def collect_stabilized_meta(
     mask_by_tid: Dict[int, Any],
     locked_id: Optional[int],
     unique_ids: set,
-) -> Tuple[List[Dict[str, Any]], List[int], List[Tuple[float, float, float, float]], Optional[Tuple[int, int, int, int]]]:
-    """Tổng hợp metadata hộp đã ổn định, danh sách foreground cho GMC và hộp mục tiêu đang khóa."""
+) -> Tuple[
+    List[Dict[str, Any]], List[int], List[Tuple[float, float, float, float]],
+    Optional[Tuple[int, int, int, int]], List[int], Optional[Tuple[int, int, int, int]],
+]:
+    """Tách kênh hiển thị (`active_ids`, `locked_bbox`) khỏi kênh thấy thật (`observed_ids`, `observed_locked_bbox`)."""
     detections_meta: List[Dict[str, Any]] = []
     active_ids: List[int] = []
+    observed_ids: List[int] = []
     fg_boxes: List[Tuple[float, float, float, float]] = []
     locked_bbox: Optional[Tuple[int, int, int, int]] = None
+    observed_locked_bbox: Optional[Tuple[int, int, int, int]] = None
     for sd in stabilized:
         tid = int(sd["track_id"])
-        if locked_id is not None and tid == locked_id and tid in mask_by_tid:
+        is_ff = bool(sd.get("is_forward_fill", False))
+        if locked_id is not None and tid == locked_id and (not is_ff) and tid in mask_by_tid:
             sd["mask"] = mask_by_tid[tid]
         b = tuple(int(round(v)) for v in sd["bbox"])
         detections_meta.append({"track_id": tid, "bbox": b, "conf": float(sd["conf"])})
-        if not sd.get("is_forward_fill", False):
-            fg_boxes.append(tuple(float(v) for v in sd["bbox"]))
         active_ids.append(tid)
+        if not is_ff:
+            fg_boxes.append(tuple(float(v) for v in sd["bbox"]))
+            observed_ids.append(tid)
         if tid > 0:
             unique_ids.add(tid)
         if locked_id is not None and tid == locked_id:
             locked_bbox = b  # type: ignore[assignment]
-    return detections_meta, active_ids, fg_boxes, locked_bbox
+            if not is_ff:
+                observed_locked_bbox = b  # type: ignore[assignment]
+    return detections_meta, active_ids, fg_boxes, locked_bbox, observed_ids, observed_locked_bbox
 
 
 @dataclass
@@ -131,6 +140,7 @@ class WorkflowConfig:
     occluded_hold_sec: float = 0.45
     locked_hold_sec: float = 0.50
     hold_drift_frames: int = 2
+    coast_timeout_sec: float = DEFAULT_COAST_TIMEOUT_SEC
     include_masks: bool = False
     default_fps: float = 30.0
 
@@ -156,6 +166,7 @@ class WorkflowConfig:
             "min_cutoff": float(s.min_cutoff), "beta": float(s.beta),
             "max_hold_sec": float(s.max_hold_sec), "occluded_hold_sec": float(s.occluded_hold_sec),
             "locked_hold_sec": float(s.locked_hold_sec), "hold_drift_frames": int(s.hold_drift_frames),
+            "coast_timeout_sec": float(s.coast_timeout_sec),
             "edge_ram_budget_mb": float(cfg.ram_budget_mb), "include_masks": bool(cfg.include_masks),
         }
         kwargs.update(overrides)
@@ -241,6 +252,7 @@ class TrackingStepResult:
     detections_meta: List[Dict[str, Any]] = field(default_factory=list)
     mask_by_tid: Dict[int, Any] = field(default_factory=dict)
     active_ids: List[int] = field(default_factory=list)
+    observed_ids: List[int] = field(default_factory=list)
     reacquired_ids: List[int] = field(default_factory=list)
     unique_total: int = 0
     reid_total: int = 0
@@ -329,25 +341,31 @@ def extract_raw_detections_from_result(res: Any) -> Tuple[List[Dict[str, Any]], 
 def compute_c2_step_state(
     link: Optional[BaseDroneLink],
     frame_idx: int,
-    active_ids: List[int],
+    observed_ids: List[int],
     locked_id: Optional[int],
-    locked_bbox: Optional[Tuple[int, int, int, int]],
+    observed_locked_bbox: Optional[Tuple[int, int, int, int]],
     frame_hw: Tuple[int, int],
+    step_dt: Optional[float] = None,
+    standalone_fsm: Optional[LockFSMCore] = None,
 ) -> Tuple[str, Optional[int], Optional[Dict[str, float]]]:
-    """Cập nhật trạng thái FSM & vector sai lệch tâm cho kênh C2 (hoặc chế độ khóa standalone)."""
+    """Cập nhật trạng thái FSM 5 pha & vector sai lệch tâm CHỈ từ detection thật (khóa van khi `[HOLD]`/`COASTING`)."""
     if link is not None and link.connected:
-        info = link.update_fsm(active_ids, frame_idx, locked_bbox=locked_bbox, frame_shape=frame_hw)
+        info = link.update_fsm(
+            observed_ids, frame_idx, locked_bbox=observed_locked_bbox, frame_shape=frame_hw, dt=step_dt
+        )
         return info["state"], info["locked_target_id"], info["center_offset"]
     if locked_id is not None:
-        fsm = (
-            DroneFlightState.TARGET_LOCKED.value
-            if locked_id in active_ids
-            else DroneFlightState.TARGET_LOST_SPIN_SEARCH.value
-        )
+        seen_real = (locked_id in observed_ids) and (observed_locked_bbox is not None)
+        if standalone_fsm is not None:
+            if standalone_fsm.state == DroneFlightState.SEARCH_ALL_IDS:
+                standalone_fsm.on_lock()
+            fsm = standalone_fsm.step(seen_real, dt=step_dt, target_id=locked_id)["state"]
+        else:
+            fsm = DroneFlightState.TARGET_LOCKED.value if seen_real else DroneFlightState.TARGET_COASTING.value
         offset = None
-        if locked_bbox is not None and frame_hw[0] > 0 and frame_hw[1] > 0:
+        if fsm == DroneFlightState.TARGET_LOCKED.value and observed_locked_bbox is not None and frame_hw[0] > 0 and frame_hw[1] > 0:
             fh, fw = frame_hw
-            cx, cy = 0.5 * (locked_bbox[0] + locked_bbox[2]), 0.5 * (locked_bbox[1] + locked_bbox[3])
+            cx, cy = 0.5 * (observed_locked_bbox[0] + observed_locked_bbox[2]), 0.5 * (observed_locked_bbox[1] + observed_locked_bbox[3])
             offset = {
                 "dx": round(cx - fw * 0.5, 1),
                 "dy": round(cy - fh * 0.5, 1),
@@ -355,6 +373,8 @@ def compute_c2_step_state(
                 "norm_dy": round((cy - fh * 0.5) / (fh * 0.5), 3),
             }
         return fsm, locked_id, offset
+    if standalone_fsm is not None and standalone_fsm.state != DroneFlightState.SEARCH_ALL_IDS:
+        standalone_fsm.on_unlock()
     return DroneFlightState.SEARCH_ALL_IDS.value, None, None
 
 

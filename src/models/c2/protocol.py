@@ -1,6 +1,6 @@
 """
 Tầng Model — Giao thức Khóa Mục tiêu (`LockTargetCommand`, `UnlockTargetCommand`, `LockTargetAck`)
-và Máy trạng thái Nhiệm vụ Bán tự hành 4 trạng thái (`DroneFlightState`, `TargetMissionController`).
+và Máy trạng thái Nhiệm vụ Bán tự hành 5 trạng thái (`DroneFlightState`, `LockFSMCore`, `TargetMissionController`).
 """
 
 from __future__ import annotations
@@ -8,15 +8,19 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from enum import Enum
 import json
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.config import DEFAULT_COAST_TIMEOUT_SEC
+
 
 class DroneFlightState(str, Enum):
-    """Trạng thái điều khiển của UAV trong nhiệm vụ bám vết."""
+    """Trạng thái điều khiển của UAV trong nhiệm vụ bám vết (5 trạng thái có đệm COASTING)."""
 
     SEARCH_ALL_IDS = "SEARCH_ALL_IDS"
     TARGET_LOCKED = "TARGET_LOCKED"
+    TARGET_COASTING = "TARGET_COASTING"
     TARGET_LOST_SPIN_SEARCH = "TARGET_LOST_SPIN_SEARCH"
     STANDBY_HOVER = "STANDBY_HOVER"
 
@@ -101,24 +105,145 @@ def compute_center_offset(
     }
 
 
+class LockFSMCore:
+    """
+    Lõi máy trạng thái 5 pha dùng chung cho C2 (`TargetMissionController`, `UDPJsonDroneLink`)
+    và chế độ khóa standalone (`TrackingWorkflow`).
+
+    Đơn điệu thời gian: dùng `dt` tích lũy khi có (tái lập 100% trên video offline),
+    tự fallback `time.monotonic()` khi không truyền `dt`.
+    """
+
+    def __init__(
+        self,
+        coast_timeout_seconds: float = DEFAULT_COAST_TIMEOUT_SEC,
+        search_timeout_seconds: float = 12.0,
+        yaw_rate_deg_per_sec: float = 30.0,
+    ) -> None:
+        self.coast_timeout_seconds = max(0.0, float(coast_timeout_seconds))
+        self.search_timeout_seconds = max(0.0, float(search_timeout_seconds))
+        self.yaw_rate_deg_per_sec = float(yaw_rate_deg_per_sec)
+        self.state: DroneFlightState = DroneFlightState.SEARCH_ALL_IDS
+        self.coast_elapsed_sec: float = 0.0
+        self.spin_elapsed_sec: float = 0.0
+        self._phase_start_mono: Optional[float] = None
+        self.last_seen_time: float = time.monotonic()
+
+    def on_lock(self) -> None:
+        self.state = DroneFlightState.TARGET_LOCKED
+        self.coast_elapsed_sec = 0.0
+        self.spin_elapsed_sec = 0.0
+        self._phase_start_mono = None
+        self.last_seen_time = time.monotonic()
+
+    def on_unlock(self) -> None:
+        self.state = DroneFlightState.SEARCH_ALL_IDS
+        self.coast_elapsed_sec = 0.0
+        self.spin_elapsed_sec = 0.0
+        self._phase_start_mono = None
+
+    def _advance_elapsed(self, current: float, dt: Optional[float], now: float) -> float:
+        if dt is not None and math.isfinite(float(dt)) and float(dt) > 0.0:
+            return current + float(dt)
+        if self._phase_start_mono is None:
+            self._phase_start_mono = now
+            return 0.0
+        return max(current, now - self._phase_start_mono)
+
+    def _enter_spin(self, now: float, action: Dict[str, Any]) -> Dict[str, Any]:
+        self.state = DroneFlightState.TARGET_LOST_SPIN_SEARCH
+        self.spin_elapsed_sec = 0.0
+        self._phase_start_mono = now
+        action["action"] = "INITIATE_360_SPIN_SEARCH"
+        action["yaw_rate"] = self.yaw_rate_deg_per_sec
+        action["state"] = self.state.value
+        return action
+
+    def step(
+        self, target_in_view: bool, dt: Optional[float] = None, target_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        now = time.monotonic()
+        action: Dict[str, Any] = {"action": "NONE", "state": self.state.value, "yaw_rate": 0.0}
+        if self.state == DroneFlightState.SEARCH_ALL_IDS:
+            action["action"] = "MANUAL_PILOT_FLIGHT"
+            return action
+
+        if target_in_view:
+            was_lost = self.state != DroneFlightState.TARGET_LOCKED
+            self.on_lock()
+            action["action"] = "TARGET_REACQUIRED_RESUME_TRACKING" if was_lost else "SEMI_AUTONOMOUS_TRACKING"
+            if target_id is not None:
+                action["target_id"] = target_id
+            action["state"] = self.state.value
+            return action
+
+        if self.state == DroneFlightState.TARGET_LOCKED:
+            if self.coast_timeout_seconds <= 0.0:
+                return self._enter_spin(now, action)
+            self.state = DroneFlightState.TARGET_COASTING
+            self.coast_elapsed_sec = 0.0
+            self._phase_start_mono = now
+            self.coast_elapsed_sec = self._advance_elapsed(0.0, dt, now)
+            if self.coast_elapsed_sec >= self.coast_timeout_seconds - 1e-9:
+                return self._enter_spin(now, action)
+            action["action"] = "COASTING_HOLD_POSITION"
+            action["coast_elapsed"] = round(self.coast_elapsed_sec, 3)
+        elif self.state == DroneFlightState.TARGET_COASTING:
+            self.coast_elapsed_sec = self._advance_elapsed(self.coast_elapsed_sec, dt, now)
+            if self.coast_elapsed_sec >= self.coast_timeout_seconds - 1e-9:
+                return self._enter_spin(now, action)
+            action["action"] = "COASTING_HOLD_POSITION"
+            action["coast_elapsed"] = round(self.coast_elapsed_sec, 3)
+        elif self.state == DroneFlightState.TARGET_LOST_SPIN_SEARCH:
+            self.spin_elapsed_sec = self._advance_elapsed(self.spin_elapsed_sec, dt, now)
+            if self.spin_elapsed_sec >= self.search_timeout_seconds - 1e-9:
+                self.state = DroneFlightState.STANDBY_HOVER
+                self._phase_start_mono = now
+                action["action"] = "ENTER_STANDBY_HOVER"
+            else:
+                action["action"] = "EXECUTING_360_SPIN_SEARCH"
+                action["yaw_rate"] = self.yaw_rate_deg_per_sec
+                action["search_elapsed"] = round(self.spin_elapsed_sec, 1)
+        elif self.state == DroneFlightState.STANDBY_HOVER:
+            action["action"] = "HOLD_POSITION_HOVER"
+
+        action["state"] = self.state.value
+        return action
+
+
 class TargetMissionController:
-    """Bộ điều phối nhiệm vụ FSM 4 trạng thái mô phỏng trên Companion Computer (Pi 5 / ESP32)."""
+    """Bộ điều phối nhiệm vụ FSM 5 trạng thái mô phỏng trên Companion Computer (Pi 5 / ESP32)."""
 
     def __init__(
         self,
         memory_bank: Any,
         search_timeout_seconds: float = 12.0,
         yaw_rate_deg_per_sec: float = 30.0,
+        coast_timeout_seconds: float = DEFAULT_COAST_TIMEOUT_SEC,
     ):
         self.memory_bank = memory_bank
-        self.search_timeout_seconds = search_timeout_seconds
-        self.yaw_rate_deg_per_sec = yaw_rate_deg_per_sec
-
-        self.state: DroneFlightState = DroneFlightState.SEARCH_ALL_IDS
+        self.search_timeout_seconds = float(search_timeout_seconds)
+        self.coast_timeout_seconds = max(0.0, float(coast_timeout_seconds))
+        self.yaw_rate_deg_per_sec = float(yaw_rate_deg_per_sec)
+        self._fsm = LockFSMCore(
+            coast_timeout_seconds=self.coast_timeout_seconds,
+            search_timeout_seconds=self.search_timeout_seconds,
+            yaw_rate_deg_per_sec=self.yaw_rate_deg_per_sec,
+        )
         self.locked_target_id: Optional[int] = None
-        self.last_seen_target_time: float = time.monotonic()
-        self.spin_search_start_time: Optional[float] = None
         print(f"[*] [TargetMissionController] Khởi tạo FSM: Trạng thái ban đầu = {self.state.value}")
+
+    @property
+    def state(self) -> DroneFlightState:
+        return self._fsm.state
+
+    @state.setter
+    def state(self, val: DroneFlightState) -> None:
+        self._fsm.state = val
+
+    @property
+    def last_seen_target_time(self) -> float:
+        return self._fsm.last_seen_time
 
     def handle_lock_command(self, cmd_json: str) -> str:
         cmd = LockTargetCommand.from_json(cmd_json)
@@ -126,9 +251,8 @@ class TargetMissionController:
 
         if self.memory_bank.lock_target(cmd.target_id):
             self.locked_target_id = cmd.target_id
-            self.state = DroneFlightState.TARGET_LOCKED
+            self._fsm.on_lock()
             self.memory_bank.mode = "locked_only"
-            self.last_seen_target_time = time.monotonic()
             target_mem = self.memory_bank.active_tracks.get(cmd.target_id) or self.memory_bank.lost_tracks.get(cmd.target_id)
             ack = LockTargetAck(
                 command_id=cmd.command_id,
@@ -157,8 +281,7 @@ class TargetMissionController:
             self.memory_bank.unlock_target()
             self.memory_bank.mode = "all"
         self.locked_target_id = None
-        self.spin_search_start_time = None
-        self.state = DroneFlightState.SEARCH_ALL_IDS
+        self._fsm.on_unlock()
         msg = (
             f"Đã hủy khóa mục tiêu #{prev_id}. Trở về chế độ quét toàn cảnh."
             if prev_id
@@ -168,49 +291,8 @@ class TargetMissionController:
         print(f"[Pi5 -> GCS] PHẢN HỒI ACK_OK: Hủy khóa mục tiêu (#{prev_id}) thành công.")
         return ack.to_json()
 
-    def update_cycle(self, active_track_ids: List[int], frame_idx: int) -> Dict[str, Any]:
-        now = time.monotonic()
-        action: Dict[str, Any] = {"action": "NONE", "state": self.state.value, "yaw_rate": 0.0}
-        if self.state == DroneFlightState.SEARCH_ALL_IDS:
-            action["action"] = "MANUAL_PILOT_FLIGHT"
-            return action
-
+    def update_cycle(
+        self, active_track_ids: List[int], frame_idx: int, dt: Optional[float] = None
+    ) -> Dict[str, Any]:
         target_in_view = self.locked_target_id is not None and self.locked_target_id in active_track_ids
-        if self.state == DroneFlightState.TARGET_LOCKED:
-            if target_in_view:
-                self.last_seen_target_time = now
-                action["action"] = "SEMI_AUTONOMOUS_TRACKING"
-                action["target_id"] = self.locked_target_id
-            else:
-                print(f"\n[!] [Pi5 FSM] MỤC TIÊU #{self.locked_target_id} MẤT DẤU! KÍCH HOẠT XOAY 360 ĐỘ TÌM KIẾM...")
-                self.state = DroneFlightState.TARGET_LOST_SPIN_SEARCH
-                self.spin_search_start_time = now
-                action["action"] = "INITIATE_360_SPIN_SEARCH"
-                action["yaw_rate"] = self.yaw_rate_deg_per_sec
-        elif self.state == DroneFlightState.TARGET_LOST_SPIN_SEARCH:
-            if target_in_view:
-                print(f"\n[+] [Pi5 FSM] TÁI NHẬN DIỆN THÀNH CÔNG MỤC TIÊU #{self.locked_target_id}! TIẾP TỤC BÁM.")
-                self.state = DroneFlightState.TARGET_LOCKED
-                self.spin_search_start_time = None
-                self.last_seen_target_time = now
-                action["action"] = "TARGET_REACQUIRED_RESUME_TRACKING"
-                action["target_id"] = self.locked_target_id
-            else:
-                elapsed = now - (self.spin_search_start_time or now)
-                if elapsed >= self.search_timeout_seconds:
-                    print(f"\n[!] [Pi5 FSM] HẾT GIỜ QUÉT ({self.search_timeout_seconds}s) -> STANDBY_HOVER.")
-                    self.state = DroneFlightState.STANDBY_HOVER
-                    action["action"] = "ENTER_STANDBY_HOVER"
-                else:
-                    action["action"] = "EXECUTING_360_SPIN_SEARCH"
-                    action["yaw_rate"] = self.yaw_rate_deg_per_sec
-                    action["search_elapsed"] = round(elapsed, 1)
-        elif self.state == DroneFlightState.STANDBY_HOVER:
-            if target_in_view:
-                self.state = DroneFlightState.TARGET_LOCKED
-                action["action"] = "SEMI_AUTONOMOUS_TRACKING"
-            else:
-                action["action"] = "HOLD_POSITION_HOVER"
-
-        action["state"] = self.state.value
-        return action
+        return self._fsm.step(target_in_view, dt=dt, target_id=self.locked_target_id)

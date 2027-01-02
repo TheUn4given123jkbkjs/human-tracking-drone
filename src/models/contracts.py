@@ -171,6 +171,7 @@ class FrameResult:
     tracks: List[TrackObject]
     active_ids: List[int]
     reacquired_ids: List[int]
+    observed_ids: List[int] = field(default_factory=list)
     locked_id: Optional[int] = None
     locked_target: Optional[TrackObject] = None
     aim_offset: Optional[AimOffset] = None
@@ -187,7 +188,8 @@ class FrameResult:
             "frame_idx": int(self.frame_idx), "timestamp": _safe_float(self.timestamp),
             "dt": _safe_float(self.dt), "frame_size": [int(self.frame_size[0]), int(self.frame_size[1])],
             "state": str(self.state), "tracks": [t.to_dict(include_mask=include_masks) for t in self.tracks],
-            "active_ids": [int(i) for i in self.active_ids], "reacquired_ids": [int(i) for i in self.reacquired_ids],
+            "active_ids": [int(i) for i in self.active_ids], "observed_ids": [int(i) for i in self.observed_ids],
+            "reacquired_ids": [int(i) for i in self.reacquired_ids],
             "locked_id": None if self.locked_id is None else int(self.locked_id),
             "locked_target": None if self.locked_target is None else self.locked_target.to_dict(include_mask=include_masks),
             "aim_offset": None if self.aim_offset is None else self.aim_offset.to_dict(),
@@ -237,21 +239,24 @@ def frame_result_from_step(step: Any, include_masks: bool = False) -> FrameResul
                 locked_target = trk
     raw_active = getattr(step, "active_ids", None)
     active_ids = [int(i) for i in raw_active] if raw_active else [t.track_id for t in tracks]
+    raw_obs = getattr(step, "observed_ids", None)
+    observed_ids = [int(i) for i in raw_obs] if raw_obs else [t.track_id for t in tracks if not t.is_hold]
+    fsm_state = str(getattr(step, "fsm_state", "SEARCH_ALL_IDS") or "SEARCH_ALL_IDS")
     aim_offset: Optional[AimOffset] = None
-    if locked_id is not None:
+    locked_is_real = locked_target is not None and not locked_target.is_hold
+    if locked_id is not None and fsm_state == "TARGET_LOCKED" and locked_is_real:
         raw_off = getattr(step, "center_offset", None)
         aim_offset = (
             AimOffset.from_raw_offset(locked_id, raw_off, fw, fh)
             if raw_off is not None
-            else (AimOffset.from_bbox(locked_id, locked_target.bbox, fw, fh) if locked_target is not None else None)
+            else AimOffset.from_bbox(locked_id, locked_target.bbox, fw, fh)
         )
     raw_edge = getattr(step, "edge_resources", None)
     return FrameResult(
         frame_idx=int(getattr(step, "frame_idx", 0) or 0), timestamp=_safe_float(getattr(step, "timestamp", 0.0)),
         dt=_safe_float(getattr(step, "step_dt", getattr(step, "dt", 0.0))), frame_size=(fw, fh), state=state,
-        tracks=tracks, active_ids=active_ids, reacquired_ids=reacq_ids, locked_id=locked_id,
-        locked_target=locked_target, aim_offset=aim_offset,
-        fsm_state=str(getattr(step, "fsm_state", "SEARCH_ALL_IDS") or "SEARCH_ALL_IDS"),
+        tracks=tracks, active_ids=active_ids, reacquired_ids=reacq_ids, observed_ids=observed_ids,
+        locked_id=locked_id, locked_target=locked_target, aim_offset=aim_offset, fsm_state=fsm_state,
         fps=_safe_float(getattr(step, "fps", 0.0)), ai_fps=_safe_float(getattr(step, "ai_fps", 0.0)),
         unique_total=int(getattr(step, "unique_total", 0) or 0), reid_total=int(getattr(step, "reid_total", 0) or 0),
         timings={str(k): _safe_float(v) for k, v in (getattr(step, "timings", None) or {}).items()},

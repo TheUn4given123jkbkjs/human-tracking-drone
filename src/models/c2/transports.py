@@ -13,6 +13,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple, Type
 import uuid
 
+from src.config import DEFAULT_COAST_TIMEOUT_SEC
 from src.models.c2.protocol import (
     DroneFlightState,
     LockTargetAck,
@@ -71,10 +72,16 @@ class BaseDroneLink(ABC):
         frame_idx: int,
         locked_bbox: Optional[Tuple[int, int, int, int]] = None,
         frame_shape: Optional[Tuple[int, int]] = None,
+        dt: Optional[float] = None,
     ) -> Dict[str, Any]:
-        if frame_shape is not None and locked_bbox is not None:
+        if (
+            self.locked_target_id is not None
+            and self.fsm_state == DroneFlightState.TARGET_LOCKED.value
+            and frame_shape is not None
+            and locked_bbox is not None
+        ):
             self.last_center_offset = compute_center_offset(locked_bbox, frame_shape[1], frame_shape[0])
-        elif self.locked_target_id is None:
+        else:
             self.last_center_offset = None
         return {
             "state": self.fsm_state,
@@ -133,12 +140,23 @@ class DroneLinkFactory:
 class LocalMockDroneLink(BaseDroneLink):
     """Trình mô phỏng Drone cục bộ gắn `TargetMissionController` + quỹ đạo GPS tuần tra vòng tròn."""
 
-    def __init__(self, memory_bank: Any = None, search_timeout_seconds: float = 12.0, **kwargs):
+    def __init__(
+        self,
+        memory_bank: Any = None,
+        search_timeout_seconds: float = 12.0,
+        coast_timeout_seconds: float = DEFAULT_COAST_TIMEOUT_SEC,
+        **kwargs,
+    ):
         super().__init__(memory_bank=memory_bank)
         self.endpoint = "local://mock-drone"
         self._search_timeout = search_timeout_seconds
+        self._coast_timeout = max(0.0, float(coast_timeout_seconds))
         self._controller: Optional[TargetMissionController] = (
-            TargetMissionController(memory_bank, search_timeout_seconds=search_timeout_seconds)
+            TargetMissionController(
+                memory_bank,
+                search_timeout_seconds=search_timeout_seconds,
+                coast_timeout_seconds=self._coast_timeout,
+            )
             if memory_bank is not None
             else None
         )
@@ -176,7 +194,11 @@ class LocalMockDroneLink(BaseDroneLink):
         super().attach_memory_bank(memory_bank)
         with self._lock:
             if memory_bank is not None:
-                self._controller = TargetMissionController(memory_bank, search_timeout_seconds=self._search_timeout)
+                self._controller = TargetMissionController(
+                    memory_bank,
+                    search_timeout_seconds=self._search_timeout,
+                    coast_timeout_seconds=self._coast_timeout,
+                )
                 self.fsm_state = self._controller.state.value
                 self.locked_target_id = self._controller.locked_target_id
             else:
@@ -276,14 +298,15 @@ class LocalMockDroneLink(BaseDroneLink):
         frame_idx: int,
         locked_bbox: Optional[Tuple[int, int, int, int]] = None,
         frame_shape: Optional[Tuple[int, int]] = None,
+        dt: Optional[float] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             if self._controller is not None and self.connected:
-                info = self._controller.update_cycle(active_track_ids, frame_idx)
+                info = self._controller.update_cycle(active_track_ids, frame_idx, dt=dt)
                 self.fsm_state = info["state"]
                 self.last_action = info["action"]
                 self.locked_target_id = self._controller.locked_target_id
-            return super().update_fsm(active_track_ids, frame_idx, locked_bbox, frame_shape)
+            return super().update_fsm(active_track_ids, frame_idx, locked_bbox, frame_shape, dt=dt)
 
 
 from src.models.c2.udp_transport import UDPJsonDroneLink  # noqa: E402

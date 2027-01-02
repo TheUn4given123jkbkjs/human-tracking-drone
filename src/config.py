@@ -94,6 +94,7 @@ DEFAULT_AMBIGUITY_MARGIN = 0.05    # Biên chênh lệch tối thiểu (best - s
 DEFAULT_LOCK_FOCUS_MODE = "focused"  # "focused" (cắt tải người lạ xa >2.5*L khi khóa) | "full_crowd" (giữ MOT toàn cảnh)
 VALID_LOCK_FOCUS_MODES = ("focused", "full_crowd")
 DEFAULT_NEW_TRACK_INIT_FRAMES = 3    # Số frame thử việc toàn cục trước khi cấp canonical ID mới (Issue #3)
+DEFAULT_COAST_TIMEOUT_SEC = 0.50     # Thời gian đệm TARGET_COASTING trước khi xoay 360° tìm kiếm (Issue #4)
 
 # CWD-Safe Asset Resolution (an toàn khi gọi từ thư mục dự án khác sau pip install)
 _TRACKER_YAML_MAP: Dict[str, Tuple[str, str]] = {
@@ -211,12 +212,13 @@ class StabilizerConfig:
     occluded_hold_sec: float = 0.45
     locked_hold_sec: float = 0.50
     hold_drift_frames: int = 2
+    coast_timeout_sec: float = DEFAULT_COAST_TIMEOUT_SEC
 
     def __post_init__(self) -> None:
         if float(self.min_cutoff) <= 0.0 or float(self.beta) < 0.0:
             raise ValueError("min_cutoff phải > 0 và beta phải >= 0")
-        if min(self.max_hold_sec, self.occluded_hold_sec, self.locked_hold_sec, self.hold_drift_frames) < 0:
-            raise ValueError("Các tham số hold của StabilizerConfig phải >= 0")
+        if min(self.max_hold_sec, self.occluded_hold_sec, self.locked_hold_sec, self.hold_drift_frames, self.coast_timeout_sec) < 0:
+            raise ValueError("Các tham số hold/coast của StabilizerConfig phải >= 0")
 
 
 _SHORTHAND_ROUTES: Dict[str, Tuple[str, str]] = {
@@ -225,7 +227,7 @@ _SHORTHAND_ROUTES: Dict[str, Tuple[str, str]] = {
     "reid_backend": ("reid", "backend"), "reid_arch": ("reid", "arch"), "reid_update_interval": ("reid", "update_interval"),
     **{k: ("reid", k) for k in ("attention_mode", "max_lost_sec", "locked_lost_sec", "update_interval", "max_prototypes", "lock_focus_mode", "new_track_init_frames")},
     "use_stabilizer": ("stabilizer", "enabled"), "stabilizer_enabled": ("stabilizer", "enabled"),
-    **{k: ("stabilizer", k) for k in ("min_cutoff", "beta", "max_hold_sec", "occluded_hold_sec", "locked_hold_sec", "hold_drift_frames")},
+    **{k: ("stabilizer", k) for k in ("min_cutoff", "beta", "max_hold_sec", "occluded_hold_sec", "locked_hold_sec", "hold_drift_frames", "coast_timeout_sec")},
 }
 _PIPELINE_TOP_FIELDS = frozenset({"tracker", "ram_budget_mb", "include_masks", "configs_dir"})
 _SUBCONFIG_TYPES = {"detector": DetectorConfig, "reid": ReIDConfig, "stabilizer": StabilizerConfig}

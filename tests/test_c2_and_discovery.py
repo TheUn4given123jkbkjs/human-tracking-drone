@@ -123,12 +123,12 @@ def test_udp_drone_link_loopback():
 
 
 def test_mock_drone_link_fsm_transitions():
-    """Kiểm chứng LocalMockDroneLink + MemoryBank chuyển đủ 4 trạng thái FSM."""
-    bank = AppearanceMemoryBank()
+    """Kiểm chứng LocalMockDroneLink + MemoryBank chuyển đủ 5 trạng thái FSM (có TARGET_COASTING)."""
+    bank = AppearanceMemoryBank(new_track_init_frames=1)
     dummy_frame = np.full((360, 640, 3), 120, dtype=np.uint8)
     bank.process_frame(dummy_frame, 1, [{"raw_id": 1, "bbox": (100, 100, 160, 220), "conf": 0.9}])
 
-    link = LocalMockDroneLink(memory_bank=bank, search_timeout_seconds=0.25)
+    link = LocalMockDroneLink(memory_bank=bank, search_timeout_seconds=0.25, coast_timeout_seconds=0.10)
     link.set_home_anchor(10.80, 106.65)
     assert link.connect()["connected"] is True
     st_mock = link.get_status()
@@ -137,15 +137,18 @@ def test_mock_drone_link_fsm_transitions():
     ack = link.send_lock_target(1)
     assert ack.status == "ACK_OK" and link.fsm_state == DroneFlightState.TARGET_LOCKED.value
 
-    info1 = link.update_fsm(active_track_ids=[], frame_idx=2)
+    info_coast = link.update_fsm(active_track_ids=[], frame_idx=2, dt=0.04)
+    assert info_coast["state"] == DroneFlightState.TARGET_COASTING.value
+    assert info_coast["center_offset"] is None
+
+    info1 = link.update_fsm(active_track_ids=[], frame_idx=3, dt=0.08)
     assert info1["state"] == DroneFlightState.TARGET_LOST_SPIN_SEARCH.value
 
-    time.sleep(0.30)
-    info2 = link.update_fsm(active_track_ids=[], frame_idx=3)
+    info2 = link.update_fsm(active_track_ids=[], frame_idx=4, dt=0.30)
     assert info2["state"] == DroneFlightState.STANDBY_HOVER.value
 
     info3 = link.update_fsm(
-        active_track_ids=[1], frame_idx=4, locked_bbox=(420, 180, 480, 300), frame_shape=(360, 640)
+        active_track_ids=[1], frame_idx=5, locked_bbox=(420, 180, 480, 300), frame_shape=(360, 640), dt=0.033
     )
     assert info3["state"] == DroneFlightState.TARGET_LOCKED.value
     assert info3["center_offset"] is not None and info3["center_offset"]["dx"] > 0

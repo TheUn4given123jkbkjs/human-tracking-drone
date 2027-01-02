@@ -13,8 +13,10 @@ import time
 from typing import Any, Dict, Optional, Tuple
 import uuid
 
+from src.config import DEFAULT_COAST_TIMEOUT_SEC
 from src.models.c2.protocol import (
     DroneFlightState,
+    LockFSMCore,
     LockTargetAck,
     LockTargetCommand,
     UnlockTargetCommand,
@@ -35,6 +37,8 @@ class UDPJsonDroneLink(BaseDroneLink):
         lost_timeout_sec: float = 3.5,
         memory_bank: Any = None,
         offset_send_hz: float = 20.0,
+        coast_timeout_seconds: float = DEFAULT_COAST_TIMEOUT_SEC,
+        search_timeout_seconds: float = 12.0,
         **kwargs,
     ):
         super().__init__(memory_bank=memory_bank)
@@ -44,6 +48,10 @@ class UDPJsonDroneLink(BaseDroneLink):
         self.heartbeat_interval = max(0.2, float(heartbeat_interval))
         self.lost_timeout_sec = max(1.0, float(lost_timeout_sec))
         self._offset_min_interval: float = 1.0 / max(1.0, float(offset_send_hz))
+        self._fsm = LockFSMCore(
+            coast_timeout_seconds=coast_timeout_seconds,
+            search_timeout_seconds=search_timeout_seconds,
+        )
         self.endpoint = f"udp://{self.remote_host}:{self.remote_port}"
 
         self._sock: Optional[socket.socket] = None
@@ -70,11 +78,13 @@ class UDPJsonDroneLink(BaseDroneLink):
             sent_ts = msg.get("ts")
             if isinstance(sent_ts, (int, float)):
                 self.rtt_ms = max(0.0, (now - sent_ts) * 1000.0)
-            if "fsm_state" in msg:
+            if "fsm_state" in msg and self.locked_target_id is None:
                 self.fsm_state = str(msg["fsm_state"])
             if "locked_target_id" in msg:
                 lid = msg["locked_target_id"]
                 self.locked_target_id = int(lid) if lid is not None and int(lid) >= 0 else None
+                if self.locked_target_id is None:
+                    self._fsm.on_unlock()
             lat, lon = msg.get("lat"), msg.get("lon")
             if (
                 isinstance(lat, (int, float))
@@ -221,6 +231,7 @@ class UDPJsonDroneLink(BaseDroneLink):
         self._last_rx_mono = 0.0
         self._last_offset_tx_mono = 0.0
         self.locked_target_id = None
+        self._fsm.on_unlock()
         self.fsm_state = DroneFlightState.SEARCH_ALL_IDS.value
         self.last_center_offset = None
 
@@ -257,7 +268,8 @@ class UDPJsonDroneLink(BaseDroneLink):
         )
         if ack.status == "ACK_OK":
             self.locked_target_id = ack.locked_target_id
-            self.fsm_state = DroneFlightState.TARGET_LOCKED.value
+            self._fsm.on_lock()
+            self.fsm_state = self._fsm.state.value
             if self.memory_bank is not None:
                 self.memory_bank.lock_target(ack.locked_target_id)
                 self.memory_bank.mode = "locked_only"
@@ -273,6 +285,7 @@ class UDPJsonDroneLink(BaseDroneLink):
             self.memory_bank.unlock_target()
             self.memory_bank.mode = "all"
         self.locked_target_id = None
+        self._fsm.on_unlock()
         self.fsm_state = DroneFlightState.SEARCH_ALL_IDS.value
         self.last_center_offset = None
 
@@ -298,17 +311,26 @@ class UDPJsonDroneLink(BaseDroneLink):
         frame_idx: int,
         locked_bbox: Optional[Tuple[int, int, int, int]] = None,
         frame_shape: Optional[Tuple[int, int]] = None,
+        dt: Optional[float] = None,
     ) -> Dict[str, Any]:
+        if self.connected and self.locked_target_id is not None:
+            target_seen = self.locked_target_id in active_track_ids and locked_bbox is not None
+            info = self._fsm.step(target_seen, dt=dt, target_id=self.locked_target_id)
+            self.fsm_state = info["state"]
+            self.last_action = info["action"]
         res = super().update_fsm(
             active_track_ids,
             frame_idx,
             locked_bbox=locked_bbox,
             frame_shape=frame_shape,
+            dt=dt,
         )
         if (
             self.connected
             and self._sock is not None
             and self.locked_target_id is not None
+            and self.fsm_state == DroneFlightState.TARGET_LOCKED.value
+            and locked_bbox is not None
             and self.last_center_offset is not None
         ):
             now_mono = time.monotonic()

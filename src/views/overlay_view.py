@@ -65,7 +65,9 @@ class TrackingVisualizer:
         if track_id < 0:
             return (165, 165, 165), 1, (0, 0, 0), f"TENT ({conf:.2f})"
         if is_locked:
-            return (0, 0, 255), 2, (255, 255, 255), f"LOCK #{track_id}" + (" [HOLD]" if is_ff else "")
+            if is_ff:
+                return (0, 165, 255), 2, (0, 0, 0), f"LOCK #{track_id} [COASTING]"
+            return (0, 0, 255), 2, (255, 255, 255), f"LOCK #{track_id}"
         if is_reid:
             return (255, 140, 0), 1, (255, 255, 255), f"#{track_id} [RE-ID]"
         if is_ff:
@@ -146,8 +148,8 @@ class TrackingVisualizer:
             color, thickness, text_color, label = self._resolve_track_style(track_id, conf, is_ff, is_locked, is_reid)
             (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
 
-            if is_ff and hold_ratio > 0.05 and not is_locked:
-                alpha = max(0.32, 1.0 - 0.65 * hold_ratio)
+            if is_ff and (is_locked or hold_ratio > 0.05):
+                alpha = max(0.38, 1.0 - 0.55 * hold_ratio) if is_locked else max(0.32, 1.0 - 0.65 * hold_ratio)
                 rx1, ry1 = max(0, x1 - 2), max(0, y1 - th - 5)
                 rx2, ry2 = min(fw, max(x2 + 2, x1 + tw + 5)), min(fh, y2 + 2)
                 if rx2 > rx1 and ry2 > ry1:

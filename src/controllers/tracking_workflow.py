@@ -25,7 +25,7 @@ from src.controllers.workflow_types import (
     find_target_in_detections, list_sample_videos, normalize_workflow_source,
     record_step_telemetry, resolve_pull_step_clock, resolve_push_step_clock, validate_bgr_frame,
 )
-from src.models.c2 import BaseDroneLink
+from src.models.c2 import BaseDroneLink, LockFSMCore
 from src.models.detector import UAVDetector
 from src.models.stabilizer import BBoxStabilizer, GlobalMotionEstimator
 from src.models.stream import AsyncVideoRecorder, BaseStreamReceiver, StreamReceiverFactory
@@ -56,6 +56,7 @@ class TrackingWorkflow:
         self._gme_executor, self._writer = None, None
         self._drone_link, self._telemetry_sink = None, None
         self.resource_monitor = EdgeResourceMonitor(ram_budget_mb=float(getattr(self.config, "edge_ram_budget_mb", 4096.0)))
+        self._standalone_fsm = LockFSMCore(coast_timeout_seconds=float(getattr(self.config, "coast_timeout_sec", 0.50)))
         self.open_error_state = self.open_error_message = self.session_tag = self._source_type_tag = ""
         self.record_path: Optional[str] = None
         self._opened = False
@@ -64,6 +65,7 @@ class TrackingWorkflow:
     def _reset_runtime_counters(self) -> None:
         with self._lock:
             self._standalone_locked_id: Optional[int] = None
+            self._standalone_fsm.on_unlock()
             self._last_detections: List[Dict[str, Any]] = []
             self._frame_size: Tuple[int, int] = (0, 0)
         self._last_valid_frame: Optional[np.ndarray] = None
@@ -224,6 +226,7 @@ class TrackingWorkflow:
         if ok:
             with self._lock:
                 self._standalone_locked_id = resolved_tid
+                self._standalone_fsm.on_lock()
         return {"ok": bool(ok), "locked_target_id": resolved_tid}
 
     lock_target = lock_target_by_id
@@ -237,6 +240,7 @@ class TrackingWorkflow:
     def unlock_target(self, reason: str = "USER_UNLOCK") -> Dict[str, Any]:
         with self._lock:
             self._standalone_locked_id, link = None, self._drone_link
+            self._standalone_fsm.on_unlock()
         if link is not None and link.connected:
             ack = link.send_unlock_target(reason=reason)
             return {"ok": ack.status == "ACK_OK", "ack": ack.to_dict(), "drone": link.get_status()}
@@ -338,26 +342,26 @@ class TrackingWorkflow:
     def _layer5_stabilize_boxes(
         self, frame: np.ndarray, raw_detections: List[Dict[str, Any]], mask_by_tid: Dict[int, Any],
         step_dt: float, cam_dx: float, cam_dy: float, locked_id: Optional[int], retired_ids: List[int],
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[int], Optional[Tuple[int, int, int, int]], float]:
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[int], List[int], Optional[Tuple[int, int, int, int]], float]:
         if self.stabilizer is not None:
             t_stb0 = time.perf_counter()
             stabilized = self.stabilizer.update(frame_idx=self._frame_idx, detections=raw_detections, dt=step_dt, frame_shape=frame.shape[:2], is_keyframe=True, camera_shift=(cam_dx, cam_dy), locked_id=locked_id, retired_ids=retired_ids)
             stab_ms = (time.perf_counter() - t_stb0) * 1000.0
         else:
             stabilized, stab_ms = [dict(d) for d in raw_detections], 0.0
-        dets_meta, active_ids, fg_boxes, locked_bbox = collect_stabilized_meta(stabilized, mask_by_tid, locked_id, self._unique_ids)
+        dets_meta, active_ids, fg_boxes, _disp_bbox, observed_ids, observed_locked_bbox = collect_stabilized_meta(stabilized, mask_by_tid, locked_id, self._unique_ids)
         self._prev_fg_boxes = fg_boxes
-        return stabilized, dets_meta, active_ids, locked_bbox, stab_ms
+        return stabilized, dets_meta, active_ids, observed_ids, observed_locked_bbox, stab_ms
 
     # =========================================================================
     # === TẦNG 6: KHÓA MỤC TIÊU & ĐIỀU KHIỂN C2 FSM ===
     # =========================================================================
 
     def _layer6_update_c2_and_lock(
-        self, link: Optional[BaseDroneLink], active_ids: List[int], locked_id: Optional[int],
-        locked_bbox: Optional[Tuple[int, int, int, int]], frame_hw: Tuple[int, int],
+        self, link: Optional[BaseDroneLink], observed_ids: List[int], locked_id: Optional[int],
+        observed_locked_bbox: Optional[Tuple[int, int, int, int]], frame_hw: Tuple[int, int], step_dt: float,
     ) -> Tuple[str, Optional[int], Optional[Dict[str, float]]]:
-        return compute_c2_step_state(link, self._frame_idx, active_ids, locked_id, locked_bbox, frame_hw)
+        return compute_c2_step_state(link, self._frame_idx, observed_ids, locked_id, observed_locked_bbox, frame_hw, step_dt=step_dt, standalone_fsm=self._standalone_fsm)
 
     # =========================================================================
     # === TẦNG 7: HIỂN THỊ, GHI HÌNH & XUẤT LUỒNG ===
@@ -420,13 +424,13 @@ class TrackingWorkflow:
         with self._lock:
             link = self._drone_link
             locked_id = link.locked_target_id if (link is not None and link.connected) else self._standalone_locked_id
-        stabilized, dets_meta, active_ids, locked_bbox, stab_ms = self._layer5_stabilize_boxes(frame, raw_dets, mask_by_tid, step_dt, cam_dx, cam_dy, locked_id, retired_ids)
-        fsm_state, locked_id, center_offset = self._layer6_update_c2_and_lock(link, active_ids, locked_id, locked_bbox, frame.shape[:2])
+        stabilized, dets_meta, active_ids, observed_ids, observed_locked_bbox, stab_ms = self._layer5_stabilize_boxes(frame, raw_dets, mask_by_tid, step_dt, cam_dx, cam_dy, locked_id, retired_ids)
+        fsm_state, locked_id, center_offset = self._layer6_update_c2_and_lock(link, observed_ids, locked_id, observed_locked_bbox, frame.shape[:2], step_dt)
         self._dt_ema = step_dt if self._dt_ema == 0.0 else (0.85 * self._dt_ema + 0.15 * step_dt)
         self._fps_ema = 1.0 / max(1e-4, self._dt_ema)
         step = TrackingStepResult(
             frame_idx=self._frame_idx, timestamp=frame_ts, step_dt=step_dt, state="live", frame=frame, raw_detections=raw_dets,
-            stabilized=stabilized, detections_meta=dets_meta, mask_by_tid=mask_by_tid, active_ids=active_ids, reacquired_ids=reacq_ids,
+            stabilized=stabilized, detections_meta=dets_meta, mask_by_tid=mask_by_tid, active_ids=active_ids, observed_ids=observed_ids, reacquired_ids=reacq_ids,
             unique_total=len(self._unique_ids), reid_total=self._total_reid, locked_id=locked_id, fsm_state=fsm_state,
             center_offset=center_offset, fps=self._fps_ema, model_name=self.detector.model_name, backend_label=self.detector.backend_label,
             tracker_type=self.tracker.tracker_type, timings={**t34, "gme_ms": gme_ms, "stab_ms": stab_ms, "encode_ms": 0.0, "ai_work_ms": 0.0},
