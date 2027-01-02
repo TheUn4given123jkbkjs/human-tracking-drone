@@ -350,6 +350,10 @@ class AppearanceMemoryBank:
         reid_indices, tentative_ready = self._step_update_active_tracks(frame_idx, cands, results, current_ids, frame_events)
         run_target_lock_swap_guard(self, frame, frame_idx, results, interacting, current_ids, frame_events)
         if self.is_focused_lock_active():
+            if self.dormant_tracks and reid_indices:
+                reid_indices = recover_dormant_short_gap(
+                    self, frame, frame_idx, reid_indices, cands, results, current_ids, frame_events, geometry_only=True
+                )
             defer_set: Set[int] = set()
         else:
             reid_indices = try_shadow_bridge_recovery(

@@ -229,3 +229,59 @@ def test_uaveyes_lock_switches_mode_and_cuts_osnet_on_real_video_165655() -> Non
     assert crops_foc <= 120, f"focused vượt trần 120 crops/150f trên 165655: {crops_foc}"
     assert calls_foc <= len(frames), f"Không được gọi OSNet quá 1 lần/frame khi focused: {calls_foc}/{len(frames)}"
     assert ms_foc < ms_full, f"focused phải nhanh hơn full_crowd: {ms_foc:.2f}ms vs {ms_full:.2f}ms"
+
+
+def test_focused_mode_preserves_unlocked_stranger_id_across_short_blinks_with_zero_osnet() -> None:
+    """Người lạ không bị lock chớp mất <= 2.0s trong chế độ focused phải giữ nguyên ID ở chi phí 0 OSNet."""
+    frame = _make_textured_frame()
+    ext = _SpyDeepExtractor()
+    mb = AppearanceMemoryBank(
+        feature_extractor=ext,  # type: ignore[arg-type]
+        lock_focus_mode="focused",
+        new_track_init_frames=3,
+        dormant_grace_sec=0.35,
+    )
+    box_locked = (120, 180, 220, 420)
+    box_far = (980, 180, 1080, 420)
+
+    # Khởi tạo #1 (locked) và #2 (far stranger) qua thử việc 3f
+    for fi in range(1, 5):
+        out = mb.process_frame(
+            frame, fi,
+            [
+                {"raw_id": 1, "bbox": box_locked, "conf": 0.92},
+                {"raw_id": 45, "bbox": box_far, "conf": 0.88},
+            ],
+            dt=0.033,
+        )
+    assert any(d["track_id"] == 2 and d["raw_id"] == 45 for d in out)
+    assert mb.lock_target(1) is True
+
+    # Người lạ raw#45 chớp mất 10 frame (~0.33s) và 30 frame (~1.0s) -> phải giữ nguyên #2, 0 OSNet thêm!
+    far_calls_before = sum(1 for batch in ext.calls for b in batch if b == box_far)
+    for fi in range(5, 15):
+        mb.process_frame(frame, fi, [{"raw_id": 1, "bbox": box_locked, "conf": 0.92}], dt=0.033)
+    out_r1 = mb.process_frame(
+        frame, 15,
+        [
+            {"raw_id": 1, "bbox": box_locked, "conf": 0.92},
+            {"raw_id": 45, "bbox": box_far, "conf": 0.88},
+        ],
+        dt=0.033,
+    )
+    assert next(d["track_id"] for d in out_r1 if d["raw_id"] == 45) == 2
+
+    for fi in range(16, 46):
+        mb.process_frame(frame, fi, [{"raw_id": 1, "bbox": box_locked, "conf": 0.92}], dt=0.033)
+    out_r2 = mb.process_frame(
+        frame, 46,
+        [
+            {"raw_id": 1, "bbox": box_locked, "conf": 0.92},
+            {"raw_id": 45, "bbox": box_far, "conf": 0.88},
+        ],
+        dt=0.033,
+    )
+    assert next(d["track_id"] for d in out_r2 if d["raw_id"] == 45) == 2
+    far_calls_after = sum(1 for batch in ext.calls for b in batch if b == box_far)
+    assert far_calls_after == far_calls_before, "Khôi phục chớp người lạ không được gọi OSNet!"
+    assert len(mb.lost_tracks) == 0, "Người lạ không được đi vào lost_tracks dài hạn khi focused!"

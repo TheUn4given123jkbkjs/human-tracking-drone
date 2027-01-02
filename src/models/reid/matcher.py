@@ -83,6 +83,7 @@ def find_dormant_short_gap_match(
     cand: Dict[str, Any],
     current_frame_canonical_ids: Set[int],
     head_anchor: Optional[Tuple[float, float]] = None,
+    geometry_only: bool = False,
 ) -> Optional[int]:
     """Tìm ứng viên phục hồi im lặng trong `dormant_tracks` (`<= 0.35s`)."""
     cid, bbox, center = cand["canonical_id"], cand["bbox"], cand["center"]
@@ -97,6 +98,17 @@ def find_dormant_short_gap_match(
             dist_d = head_d
         if compute_iou(bbox, dtr.last_bbox) >= 0.25 or dist_d <= max(70.0, 0.85 * dtr.last_box_size):
             return cid
+
+    if geometry_only:
+        best_geo_id: Optional[int] = None
+        best_iou = 0.45
+        for did, dtr in mb.dormant_tracks.items():
+            if did <= 0 or did in current_frame_canonical_ids:
+                continue
+            iou_d = compute_iou(bbox, dtr.last_bbox)
+            if iou_d >= best_iou:
+                best_iou, best_geo_id = iou_d, did
+        return best_geo_id
 
     best_did: Optional[int] = None
     best_score = -1.0
@@ -140,6 +152,7 @@ def recover_dormant_short_gap(
     results: List[Optional[Dict[str, Any]]],
     current_ids: Set[int],
     frame_events: List[Dict[str, Any]],
+    geometry_only: bool = False,
 ) -> List[int]:
     """Khôi phục im lặng các ứng viên vừa biến mất ngắn hạn trong `dormant_tracks`."""
     if not reid_indices or not mb.dormant_tracks:
@@ -147,25 +160,28 @@ def recover_dormant_short_gap(
     remaining: List[int] = []
     for idx_pos in reid_indices:
         cand = cands[idx_pos]
-        matched_did = find_dormant_short_gap_match(mb, frame, cand, current_ids, head_anchor=cand.get("head_anchor"))
+        matched_did = find_dormant_short_gap_match(
+            mb, frame, cand, current_ids, head_anchor=cand.get("head_anchor"), geometry_only=geometry_only
+        )
         if matched_did is None:
             remaining.append(idx_pos)
             continue
         dtr = mb.dormant_tracks.pop(matched_did)
-        f_upd = None if cand["from_unmasked_cache"] else cand["feat_by_mode"].get(dtr.slicing_mode, cand["feat"])
+        f_upd = None if (geometry_only or cand["from_unmasked_cache"]) else cand["feat_by_mode"].get(dtr.slicing_mode, cand["feat"])
+        allow_upd = bool((not geometry_only) and cand["is_clean"] and mb.last_pan_mag <= 25.0)
         other_sim = (
             mb._max_other_active_sim(matched_did, f_upd, slicing_mode=dtr.slicing_mode)
-            if (cand["is_clean"] and f_upd is not None)
+            if (allow_upd and f_upd is not None)
             else 0.0
         )
         p_ev = dtr.update(
-            f_upd, cand["bbox"], frame_idx, allow_feature_update=bool(cand["is_clean"] and mb.last_pan_mag <= 25.0),
+            f_upd, cand["bbox"], frame_idx, allow_feature_update=allow_upd,
             slicing_mode=dtr.slicing_mode, other_active_max_sim=other_sim,
             inter_margin=mb.proto_inter_margin, quality_score=cand["q_score"],
             is_border_clipped=cand["is_border_clipped"], conf=cand["conf"],
             ema_scale=cand.get("ema_scale", 1.0), head_anchor=cand.get("head_anchor"),
-            part_vectors=None if cand["from_unmasked_cache"] else cand.get("part_vecs"),
-            part_vis=None if cand["from_unmasked_cache"] else cand.get("part_vis"),
+            part_vectors=None if (not allow_upd or cand["from_unmasked_cache"]) else cand.get("part_vecs"),
+            part_vis=None if (not allow_upd or cand["from_unmasked_cache"]) else cand.get("part_vis"),
         )
         if p_ev is not None:
             frame_events.append(p_ev)

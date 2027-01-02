@@ -286,7 +286,7 @@ def _rotate_active_and_dormant(
         if aid in current_ids:
             continue
         tr = mb.active_tracks.pop(aid)
-        if focused_lock and aid != mb.locked_target_id:
+        if focused_lock and aid != mb.locked_target_id and (aid < 0 or mb.dormant_grace_sec <= 0.0):
             for rid in [r for r, c in mb.id_remap_table.items() if c == aid]:
                 del mb.id_remap_table[rid]
             continue
@@ -311,7 +311,8 @@ def _rotate_active_and_dormant(
         dtr = mb.dormant_tracks[did]
         dtr.lost_frames += 1
         dtr.lost_elapsed_sec += step_dt
-        if dtr.lost_elapsed_sec <= mb.dormant_grace_sec + 1e-6:
+        grace_sec = max(mb.dormant_grace_sec, 2.0) if (focused_lock and did > 0 and did != mb.locked_target_id) else mb.dormant_grace_sec
+        if dtr.lost_elapsed_sec <= grace_sec + 1e-6:
             continue
         mb.dormant_tracks.pop(did, None)
         if focused_lock and did != mb.locked_target_id:
