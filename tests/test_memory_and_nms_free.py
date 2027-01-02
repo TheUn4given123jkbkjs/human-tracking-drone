@@ -33,7 +33,7 @@ def test_memory_time_based_part_reid_and_occlusion_hold():
     frame[310:400, 150:250] = (30, 210, 220)
     frame[100:400, 550:650] = (60, 20, 200)
 
-    bank = AppearanceMemoryBank(max_lost_sec=10.0, locked_lost_sec=30.0)
+    bank = AppearanceMemoryBank(max_lost_sec=10.0, locked_lost_sec=30.0, lock_focus_mode="full_crowd")
     out1 = bank.process_frame(
         frame, 1,
         [{"raw_id": 1, "bbox": (150, 100, 250, 400), "conf": 0.9}, {"raw_id": 2, "bbox": (550, 100, 650, 400), "conf": 0.9}],

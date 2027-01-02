@@ -91,6 +91,8 @@ DEFAULT_BORDER_EXIT_NO_PROX_SEC = 1.5  # Track rời mép > 1.5s: tắt thưởn
 DEFAULT_TENTATIVE_MIN_CLEAN = 3    # Số frame sạch (không cắt viền) tích lũy trước khi chốt Re-ID dài hạn
 DEFAULT_TENTATIVE_MAX_FRAMES = 8   # Trần chờ tối đa (frame) cho tracklet tentative
 DEFAULT_AMBIGUITY_MARGIN = 0.05    # Biên chênh lệch tối thiểu (best - second_best) khi nhiều lost cạnh tranh
+DEFAULT_LOCK_FOCUS_MODE = "focused"  # "focused" (cắt tải người lạ xa >2.5*L khi khóa) | "full_crowd" (giữ MOT toàn cảnh)
+VALID_LOCK_FOCUS_MODES = ("focused", "full_crowd")
 
 # CWD-Safe Asset Resolution (an toàn khi gọi từ thư mục dự án khác sau pip install)
 _TRACKER_YAML_MAP: Dict[str, Tuple[str, str]] = {
@@ -182,6 +184,7 @@ class ReIDConfig:
     locked_lost_sec: float = DEFAULT_LOCKED_LOST_SEC
     update_interval: int = DEFAULT_REID_UPDATE_INTERVAL
     max_prototypes: int = DEFAULT_MAX_PROTOTYPES
+    lock_focus_mode: str = DEFAULT_LOCK_FOCUS_MODE
 
     def __post_init__(self) -> None:
         if float(self.max_lost_sec) < 0.0 or float(self.locked_lost_sec) < 0.0:
@@ -192,6 +195,9 @@ class ReIDConfig:
             raise ValueError(f"ReID backend không hợp lệ: {self.backend!r}")
         if str(self.attention_mode).strip().lower() not in ("mini_attn", "legacy_top2"):
             raise ValueError(f"attention_mode không hợp lệ: {self.attention_mode!r}")
+        self.lock_focus_mode = str(self.lock_focus_mode).strip().lower()
+        if self.lock_focus_mode not in VALID_LOCK_FOCUS_MODES:
+            raise ValueError(f"lock_focus_mode phải thuộc {VALID_LOCK_FOCUS_MODES}, nhận: {self.lock_focus_mode!r}")
 
 
 @dataclass
@@ -215,7 +221,7 @@ _SHORTHAND_ROUTES: Dict[str, Tuple[str, str]] = {
     **{k: ("detector", k) for k in ("model", "conf", "iou", "imgsz", "device", "use_fp16", "end2end", "models_dir")},
     "use_memory": ("reid", "enabled"), "reid_enabled": ("reid", "enabled"),
     "reid_backend": ("reid", "backend"), "reid_arch": ("reid", "arch"), "reid_update_interval": ("reid", "update_interval"),
-    **{k: ("reid", k) for k in ("attention_mode", "max_lost_sec", "locked_lost_sec", "update_interval", "max_prototypes")},
+    **{k: ("reid", k) for k in ("attention_mode", "max_lost_sec", "locked_lost_sec", "update_interval", "max_prototypes", "lock_focus_mode")},
     "use_stabilizer": ("stabilizer", "enabled"), "stabilizer_enabled": ("stabilizer", "enabled"),
     **{k: ("stabilizer", k) for k in ("min_cutoff", "beta", "max_hold_sec", "occluded_hold_sec", "locked_hold_sec", "hold_drift_frames")},
 }

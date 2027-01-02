@@ -13,9 +13,9 @@ import numpy as np
 import torch
 
 from src.config import (
-    DEFAULT_ADAPTIVE_EXTRACTION, DEFAULT_LOCKED_LOST_SEC, DEFAULT_MAX_LOST_FRAMES,
-    DEFAULT_MAX_LOST_SEC, DEFAULT_MAX_PROTOTYPES, DEFAULT_REID_BACKEND, DEFAULT_TRACKER,
-    resolve_reid_weights, resolve_tracker_config,
+    DEFAULT_ADAPTIVE_EXTRACTION, DEFAULT_LOCK_FOCUS_MODE, DEFAULT_LOCKED_LOST_SEC,
+    DEFAULT_MAX_LOST_FRAMES, DEFAULT_MAX_LOST_SEC, DEFAULT_MAX_PROTOTYPES,
+    DEFAULT_REID_BACKEND, DEFAULT_TRACKER, resolve_reid_weights, resolve_tracker_config,
 )
 from src.models.detector import UAVDetector
 from src.models.geometry import cxcywh_to_xyxy
@@ -90,6 +90,7 @@ class UAVTracker:
         models_dir: Optional[str | Path] = None,
         attention_mode: str = "mini_attn",
         max_history: int = DEFAULT_MAX_PROTOTYPES,
+        lock_focus_mode: str = DEFAULT_LOCK_FOCUS_MODE,
     ):
         self.detector = detector
         self.tracker_type = str(tracker_type).strip().lower()
@@ -123,6 +124,7 @@ class UAVTracker:
                 naive_rgb_black_mask=naive_rgb_black_mask,
                 max_history=int(max_history),
                 attention_mode=str(attention_mode),
+                lock_focus_mode=str(lock_focus_mode),
             )
             self._botsort_encoder = _OSNetBoTSORTEncoder(self.memory_bank.extractor)
             print(

@@ -92,6 +92,31 @@ def _apply_lock_swap_recovery(
     })
 
 
+def _find_best_swap_neighbor(
+    mb: Any,
+    frame: np.ndarray,
+    neighbor_indices: List[int],
+    results: List[Optional[Dict[str, Any]]],
+) -> Tuple[Optional[int], float]:
+    """Trích xuất OSNet (nếu thiếu) và tìm người lân cận giống Lock-Anchor nhất khi nghi ngờ đảo khóa."""
+    miss_idx = [ci for ci in neighbor_indices if results[ci] is not None and results[ci].get("feat") is None]
+    if miss_idx:
+        miss_boxes = [results[ci]["bbox"] for ci in miss_idx if results[ci] is not None]
+        miss_masks = [results[ci].get("mask") for ci in miss_idx if results[ci] is not None]
+        has_m = any(m is not None for m in miss_masks)
+        miss_feats = mb.extractor.extract_batch(frame, miss_boxes, masks=miss_masks if has_m else None)
+        for ci, fv in zip(miss_idx, miss_feats):
+            if results[ci] is not None:
+                results[ci]["feat"] = fv
+
+    best_o_idx, best_o_sim = None, 0.0
+    for ci in neighbor_indices:
+        so = lock_anchor_similarity(mb._lock_anchor_protos, results[ci].get("feat") if results[ci] else None)
+        if so > best_o_sim:
+            best_o_sim, best_o_idx = so, ci
+    return best_o_idx, best_o_sim
+
+
 def run_target_lock_swap_guard(
     mb: Any,
     frame: np.ndarray,
@@ -121,39 +146,37 @@ def run_target_lock_swap_guard(
         mb._lock_post_overlap_watch -= 1
     if not (locked_is_inter or mb._lock_post_overlap_watch > 0 or (frame_idx % 10 == 0)):
         return
+    if (
+        getattr(mb, "is_focused_lock_active", lambda: False)()
+        and (locked_is_inter or mb._lock_post_overlap_watch > 0)
+        and (frame_idx % 3 != 0)
+        and results[locked_det_idx] is not None
+        and results[locked_det_idx].get("feat") is None
+    ):
+        return
 
     l_res = results[locked_det_idx]
     assert l_res is not None
-    l_size = bbox_side_length(l_res["bbox"])
-    l_c = l_res["center"]
-    check_indices = [locked_det_idx] + [
+    l_size, l_c = bbox_side_length(l_res["bbox"]), l_res["center"]
+    neighbors = [
         o_idx for o_idx, o_res in enumerate(results)
         if o_idx != locked_det_idx and o_res is not None and o_res["track_id"] > 0
         and float(np.hypot(o_res["center"][0] - l_c[0], o_res["center"][1] - l_c[1])) <= max(180.0, 2.8 * l_size)
     ]
-    if len(check_indices) < 2:
+    if not neighbors:
         return
 
-    miss_idx = [ci for ci in check_indices if results[ci] is not None and results[ci].get("feat") is None]
-    if miss_idx:
-        miss_boxes = [results[ci]["bbox"] for ci in miss_idx if results[ci] is not None]
-        miss_masks = [results[ci].get("mask") for ci in miss_idx if results[ci] is not None]
-        has_m = any(m is not None for m in miss_masks)
-        miss_feats = mb.extractor.extract_batch(frame, miss_boxes, masks=miss_masks if has_m else None)
-        for ci, fv in zip(miss_idx, miss_feats):
-            if results[ci] is not None:
-                results[ci]["feat"] = fv
-
+    if l_res.get("feat") is None:
+        l_mask = l_res.get("mask")
+        l_res["feat"] = mb.extractor.extract_batch(frame, [l_res["bbox"]], masks=[l_mask] if l_mask is not None else None)[0]
     sim_locked = lock_anchor_similarity(mb._lock_anchor_protos, l_res.get("feat"))
-    best_o_idx, best_o_sim = None, 0.0
-    for ci in check_indices[1:]:
-        so = lock_anchor_similarity(mb._lock_anchor_protos, results[ci].get("feat") if results[ci] else None)
-        if so > best_o_sim:
-            best_o_sim, best_o_idx = so, ci
+    low_gate, high_gate = max(0.52, mb.similarity_thresh - 0.06), max(0.62, mb.similarity_thresh + 0.02)
+    if sim_locked >= low_gate:
+        mb._lock_swap_streak.clear()
+        return
 
-    low_gate = max(0.52, mb.similarity_thresh - 0.06)
-    high_gate = max(0.62, mb.similarity_thresh + 0.02)
-    if best_o_idx is not None and sim_locked < low_gate and best_o_sim >= high_gate and (best_o_sim - sim_locked) >= 0.12:
+    best_o_idx, best_o_sim = _find_best_swap_neighbor(mb, frame, neighbors, results)
+    if best_o_idx is not None and best_o_sim >= high_gate and (best_o_sim - sim_locked) >= 0.12:
         assert results[best_o_idx] is not None
         o_cid = int(results[best_o_idx]["track_id"])
         streak = mb._lock_swap_streak.get(o_cid, 0) + 1

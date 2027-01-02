@@ -79,6 +79,8 @@ def lock_bank_target(mb: Any, target_id: int) -> bool:
                 if mb.locked_target_id in p_old:
                     p_old[mb.locked_target_id].is_locked = False
         mb.locked_target_id = canonical_id
+        if getattr(mb, "lock_focus_mode", "focused") == "focused":
+            mb.mode = "locked_only"
         tr = pool[canonical_id]
         tr.is_locked = True
         tr.tentative_reid_active = False
@@ -101,6 +103,8 @@ def unlock_bank_target(mb: Any) -> None:
             pool[mb.locked_target_id].is_locked = False
     print(f"[*] [MemoryBank] Đã hủy khóa mục tiêu ID #{mb.locked_target_id}")
     mb.locked_target_id = None
+    if getattr(mb, "mode", "all") == "locked_only":
+        mb.mode = "all"
     mb._lock_anchor_protos.clear()
     mb._lock_swap_streak.clear()
     mb._lock_post_overlap_watch = 0

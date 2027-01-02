@@ -15,8 +15,8 @@ import numpy as np
 
 from src.config import (
     DEFAULT_CONF, DEFAULT_DEVICE, DEFAULT_END2END, DEFAULT_IMGSZ, DEFAULT_IOU,
-    DEFAULT_MAX_PROTOTYPES, DEFAULT_MODEL, DEFAULT_REID_ARCH, DEFAULT_TRACKER,
-    PROJECT_ROOT, PipelineConfig,
+    DEFAULT_LOCK_FOCUS_MODE, DEFAULT_MAX_PROTOTYPES, DEFAULT_MODEL, DEFAULT_REID_ARCH,
+    DEFAULT_TRACKER, PROJECT_ROOT, PipelineConfig,
 )
 from src.models.c2 import BaseDroneLink, DroneFlightState
 
@@ -104,6 +104,7 @@ class WorkflowConfig:
     reid_arch: str = DEFAULT_REID_ARCH
     attention_mode: str = "mini_attn"
     max_prototypes: int = DEFAULT_MAX_PROTOTYPES
+    lock_focus_mode: str = DEFAULT_LOCK_FOCUS_MODE
     use_fp16: bool = True
     record: bool = False
     record_path: Optional[str] = None
@@ -146,6 +147,7 @@ class WorkflowConfig:
             "tracker": str(cfg.tracker), "use_memory": bool(r.enabled),
             "reid_backend": str(r.backend), "reid_arch": str(r.arch),
             "attention_mode": str(r.attention_mode), "max_prototypes": int(r.max_prototypes),
+            "lock_focus_mode": str(r.lock_focus_mode),
             "max_lost_sec": float(r.max_lost_sec), "locked_lost_sec": float(r.locked_lost_sec),
             "reid_update_interval": int(r.update_interval), "use_stabilizer": bool(s.enabled),
             "min_cutoff": float(s.min_cutoff), "beta": float(s.beta),
@@ -209,6 +211,7 @@ def build_tracker_kwargs(cfg: WorkflowConfig, detector: Any) -> Dict[str, Any]:
         "detector": detector, "tracker_type": cfg.tracker, "use_memory": bool(cfg.use_memory),
         "reid_backend": str(cfg.reid_backend or "hybrid"), "reid_arch": cfg.reid_arch or DEFAULT_REID_ARCH,
         "attention_mode": str(cfg.attention_mode or "mini_attn"), "max_history": int(cfg.max_prototypes),
+        "lock_focus_mode": str(cfg.lock_focus_mode or DEFAULT_LOCK_FOCUS_MODE),
         "configs_dir": cfg.configs_dir, "models_dir": cfg.models_dir,
         "feature_update_interval": cfg.reid_update_interval,
     }

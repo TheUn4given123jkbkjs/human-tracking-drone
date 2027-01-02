@@ -41,9 +41,38 @@ def select_active_winners(mb: Any, raw_detections: List[Dict[str, Any]]) -> Dict
     return winners
 
 
+def is_near_locked_target(mb: Any, bbox: Tuple[int, int, int, int], radius_scale: float = 2.5) -> bool:
+    """Kiểm tra hộp `bbox` có nằm trong vùng nguy cơ giao cắt `<= radius_scale * L` quanh mục tiêu khóa không."""
+    lid = getattr(mb, "locked_target_id", None)
+    if lid is None or lid not in mb.active_tracks:
+        return True
+    ltr = mb.active_tracks[lid]
+    lc = ltr.last_center
+    bc = bbox_center(bbox)
+    radius = max(180.0, float(radius_scale) * max(1.0, float(ltr.last_box_size)))
+    return float(np.hypot(bc[0] - lc[0], bc[1] - lc[1])) <= radius
+
+
 def should_extract_active(
-    mb: Any, cid: int, track: TrackMemory, frame_idx: int, is_clean: bool, ema_locked: bool
+    mb: Any,
+    cid: int,
+    track: TrackMemory,
+    frame_idx: int,
+    is_clean: bool,
+    ema_locked: bool,
+    bbox: Optional[Tuple[int, int, int, int]] = None,
+    is_interacting: bool = False,
 ) -> bool:
+    if getattr(mb, "is_focused_lock_active", lambda: False)():
+        if cid == mb.locked_target_id:
+            if ema_locked:
+                return False
+            return (frame_idx - track.last_feat_frame) >= max(1, mb.feature_update_interval // 2)
+        if not is_near_locked_target(mb, bbox or track.last_bbox, radius_scale=2.5):
+            return False
+        # Vùng gần (<= 2.5*L): chỉ trích 1 mẫu sạch ban đầu cho DRM chống tráo áo giống, không lặp mỗi 5f
+        return bool((not ema_locked) and is_clean and len(track.prototypes) == 0)
+
     has_cold = bool(getattr(getattr(mb, "consolidator", None), "cold_archive", None))
     if track.tentative_reid_active and is_clean and (len(mb.lost_tracks) > 0 or len(mb.dormant_tracks) > 0 or has_cold):
         return True
@@ -151,10 +180,15 @@ def _build_single_candidate(
     if is_active_win:
         tr = mb.active_tracks[cid]
         ema_locked = (not is_clean) and (tr.mean_feature.size > 0)
-        need_extract = should_extract_active(mb, cid, tr, frame_idx, is_clean, ema_locked)
+        need_extract = should_extract_active(
+            mb, cid, tr, frame_idx, is_clean, ema_locked, bbox=bbox, is_interacting=is_interacting
+        )
         extract_mode = "unified" if mb.extractor.uses_deep_embedding else (tr.slicing_mode if tr.hits >= 3 else cand_mode)
     else:
-        need_extract = not (is_clipped and len(mb.lost_tracks) > 0 and len(mb.dormant_tracks) == 0)
+        if getattr(mb, "is_focused_lock_active", lambda: False)():
+            need_extract = is_near_locked_target(mb, bbox, radius_scale=2.5)
+        else:
+            need_extract = not (is_clipped and len(mb.lost_tracks) > 0 and len(mb.dormant_tracks) == 0)
         extract_mode = cand_mode
 
     pre_vec = None

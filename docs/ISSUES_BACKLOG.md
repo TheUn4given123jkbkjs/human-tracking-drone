@@ -143,3 +143,22 @@
   - Hiện mỗi lần sửa code đều phải tự chạy `pytest` và `node --check` bằng tay trên máy.
 - **Hướng sửa cụ thể:**
   - [ ] Thêm file `.github/workflows/ci.yml` để GitHub tự chạy `pip install -e . --no-deps`, kiểm tra giới hạn SLOC/MVC AST, kiểm tra JS và các test không cần GPU mỗi lần push.
+
+---
+
+### Issue #11 (GitHub #12) — Nâng cấp `uaveyes.lock()` trả kèm tọa độ `(x, y)` & thêm cờ bật/tắt vẽ mũi tên ngắm (`show_aim_arrow`)
+- **Ưu tiên:** Cao (`P1`)
+- **Ngoài thực tế cần gì?**
+  - Khi người dùng gọi `engine.lock(target_id)` (hoặc `lock_at_point`), muốn nhận lại **ngay cặp tọa độ mục tiêu `(x, y)` và độ lệch tâm `(dx, dy)`** mà không phải đi tìm lại trong `tracks`, kèm cờ bật/tắt `show_aim_arrow` để hiện mũi tên ngắm trực quan khi cần (tắt đi khi chạy thuần điều khiển cho nhẹ).
+- **Hướng sửa cụ thể:**
+  - [ ] Bổ sung `target_x, target_y` vào `AimOffset` và `aim_offset` vào `LockResult`; cập nhật `UAVEyesEngine.lock()` / `lock_at_point()` trả kèm ngay.
+  - [ ] Thêm cờ `show_aim_arrow=False` kèm hàm tiện ích `UAVEyesEngine.render(frame, result, show_aim_arrow=...)` vẽ trên bản sao sạch (không vẽ đè lên ảnh gốc).
+
+---
+
+### Issue #12 (GitHub #13) — Đối chứng phương án trích đặc trưng Re-ID thích nghi góc nhìn / mặt nạ `mask` thay cho chia cứng 3 dải ngang
+- **Ưu tiên:** Trung bình (`P2`)
+- **Ngoài thực tế bị hạn chế gì?**
+  - Khi người ngồi sau bàn/laptop, dải `Chân` gần như biến mất; còn khi drone nhìn từ trên cao (`60°–90°`), cơ thể người thành hình tròn/bầu dục (đầu ở giữa, vai bao quanh) nên chia cứng 3 lát ngang (`Đầu / Thân / Chân`) không còn khớp.
+- **Hướng thử nghiệm & đối chứng (làm sau Nhóm P0):**
+  - [ ] So sánh A/B phương án chia 3 dải hiện tại với **Mask-Adaptive Pooling** (chỉ gom đặc trưng trên pixel cơ thể thật trên `mask`) và **Hình học thích nghi theo dáng khung** (góc trên cao tách vòng tâm đầu vs vòng ngoài vai/áo) trên video thật theo quy trình `system-qa`.

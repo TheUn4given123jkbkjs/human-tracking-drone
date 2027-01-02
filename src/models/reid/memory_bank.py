@@ -16,12 +16,13 @@ from src.config import (
     DEFAULT_ADAPTIVE_EXTRACTION, DEFAULT_AMBIGUITY_MARGIN, DEFAULT_BORDER_EXIT_NO_PROX_SEC,
     DEFAULT_BORDER_MARGIN_PX, DEFAULT_DEEP_PARTIAL_SIM_THRESH, DEFAULT_DEEP_PROTO_CONSIST_SIM,
     DEFAULT_DEEP_PROTO_DUP_THRESH, DEFAULT_DEEP_PROTO_MIN_THRESH, DEFAULT_DEEP_SIM_THRESH,
-    DEFAULT_DORMANT_GRACE_SEC, DEFAULT_FEATURE_UPDATE_INTERVAL, DEFAULT_LOCKED_LOST_SEC,
-    DEFAULT_MAX_LOST_FRAMES, DEFAULT_MAX_LOST_SEC, DEFAULT_MAX_PROTOTYPES, DEFAULT_MIN_QUALITY_SCORE,
-    DEFAULT_PARTIAL_SIM_THRESH, DEFAULT_PROTO_CLEAN_CONF, DEFAULT_PROTO_CONSIST_SIM,
-    DEFAULT_PROTO_DUP_THRESH, DEFAULT_PROTO_INTER_MARGIN, DEFAULT_PROTO_MIN_THRESH,
-    DEFAULT_REID_BACKEND, DEFAULT_REID_UPDATE_INTERVAL, DEFAULT_SIM_THRESH,
-    DEFAULT_TENTATIVE_MAX_FRAMES, DEFAULT_TENTATIVE_MIN_CLEAN,
+    DEFAULT_DORMANT_GRACE_SEC, DEFAULT_FEATURE_UPDATE_INTERVAL, DEFAULT_LOCK_FOCUS_MODE,
+    DEFAULT_LOCKED_LOST_SEC, DEFAULT_MAX_LOST_FRAMES, DEFAULT_MAX_LOST_SEC, DEFAULT_MAX_PROTOTYPES,
+    DEFAULT_MIN_QUALITY_SCORE, DEFAULT_PARTIAL_SIM_THRESH, DEFAULT_PROTO_CLEAN_CONF,
+    DEFAULT_PROTO_CONSIST_SIM, DEFAULT_PROTO_DUP_THRESH, DEFAULT_PROTO_INTER_MARGIN,
+    DEFAULT_PROTO_MIN_THRESH, DEFAULT_REID_BACKEND, DEFAULT_REID_UPDATE_INTERVAL,
+    DEFAULT_SIM_THRESH, DEFAULT_TENTATIVE_MAX_FRAMES, DEFAULT_TENTATIVE_MIN_CLEAN,
+    VALID_LOCK_FOCUS_MODES,
 )
 from src.models.reid.bank_helpers import (
     build_bank_summary,
@@ -94,6 +95,7 @@ class AppearanceMemoryBank:
         ambiguity_margin: float = DEFAULT_AMBIGUITY_MARGIN,
         shadow_window_sec: float = DEFAULT_SHADOW_WINDOW_SEC,
         attention_mode: str = DEFAULT_ATTENTION_MODE,
+        lock_focus_mode: str = DEFAULT_LOCK_FOCUS_MODE,
     ):
         self.extractor = feature_extractor or AppearanceFeatureExtractor(
             backend=reid_backend, reid_arch=reid_arch, naive_rgb_black_mask=naive_rgb_black_mask
@@ -130,6 +132,8 @@ class AppearanceMemoryBank:
         self.tentative_max_frames = max(self.tentative_min_clean, int(tentative_max_frames))
         self.ambiguity_margin, self.shadow_window_sec = max(0.0, float(ambiguity_margin)), max(0.0, float(shadow_window_sec))
         self.attention_mode = attention_mode if attention_mode in VALID_ATTENTION_MODES else DEFAULT_ATTENTION_MODE
+        lf = str(lock_focus_mode or DEFAULT_LOCK_FOCUS_MODE).strip().lower()
+        self.lock_focus_mode = lf if lf in VALID_LOCK_FOCUS_MODES else DEFAULT_LOCK_FOCUS_MODE
         self._lock = threading.RLock()
         self._init_mutable_state()
 
@@ -141,6 +145,14 @@ class AppearanceMemoryBank:
 
     def _lock_anchor_sim(self, feat: Optional[np.ndarray]) -> float:
         return lock_anchor_similarity(self._lock_anchor_protos, feat)
+
+    def is_focused_lock_mode(self) -> bool:
+        """Đang bật chế độ tập trung khóa (`locked_only`) với 1 mục tiêu cụ thể."""
+        return bool(self.mode == "locked_only" and self.locked_target_id is not None)
+
+    def is_focused_lock_active(self) -> bool:
+        """Đang ở chế độ tập trung khóa VÀ mục tiêu khóa đang hiện rõ trong `active_tracks`."""
+        return bool(self.is_focused_lock_mode() and self.locked_target_id in self.active_tracks)
 
     def lock_target(self, target_id: int) -> bool:
         with self._lock:
@@ -317,20 +329,21 @@ class AppearanceMemoryBank:
 
         reid_indices, tentative_ready = self._step_update_active_tracks(frame_idx, cands, results, current_ids, frame_events)
         run_target_lock_swap_guard(self, frame, frame_idx, results, interacting, current_ids, frame_events)
-        reid_indices = try_shadow_bridge_recovery(
-            self, frame, frame_idx, reid_indices, cands, results, current_ids, frame_events, frame_diag
-        )
-        reid_indices = self._step_recover_dormant(frame, frame_idx, reid_indices, cands, results, current_ids, frame_events)
-
-        if len(self.lost_tracks) >= 2 and (self._lost_pool_dirty or tuple(self.lost_tracks.keys()) != self._last_lost_keys):
-            self._deduplicate_lost_pool(frame_idx, frame_events)
-
-        confirm_tentative_reid(
-            self, frame, frame_idx, tentative_ready, raw_detections, interacting, results, current_ids, frame_events, max_extrap, frame_diag
-        )
-        defer_set = match_immediate_reid(
-            self, frame, frame_idx, reid_indices, cands, results, current_ids, frame_events, max_extrap, frame_diag
-        )
+        if self.is_focused_lock_active():
+            defer_set: Set[int] = set()
+        else:
+            reid_indices = try_shadow_bridge_recovery(
+                self, frame, frame_idx, reid_indices, cands, results, current_ids, frame_events, frame_diag
+            )
+            reid_indices = self._step_recover_dormant(frame, frame_idx, reid_indices, cands, results, current_ids, frame_events)
+            if len(self.lost_tracks) >= 2 and (self._lost_pool_dirty or tuple(self.lost_tracks.keys()) != self._last_lost_keys):
+                self._deduplicate_lost_pool(frame_idx, frame_events)
+            confirm_tentative_reid(
+                self, frame, frame_idx, tentative_ready, raw_detections, interacting, results, current_ids, frame_events, max_extrap, frame_diag
+            )
+            defer_set = match_immediate_reid(
+                self, frame, frame_idx, reid_indices, cands, results, current_ids, frame_events, max_extrap, frame_diag
+            )
         spawn_unmatched_tracks(self, frame_idx, reid_indices, defer_set, cands, results, current_ids, frame_events)
         update_coexistence_graph(self.active_tracks, current_ids)
         pos_ids = [cid for cid in current_ids if cid > 0]

@@ -219,7 +219,9 @@ def spawn_unmatched_tracks(
         feat_init = None if cand["from_unmasked_cache"] else cand["feat"]
         has_waiting = bool(mb.lost_tracks) or any(d > 0 for d in mb.dormant_tracks) or bool(getattr(getattr(mb, "consolidator", None), "cold_archive", None))
         use_provisional = bool(
-            has_waiting and ((idx_pos in defer_to_tentative) or float(getattr(mb, "last_pan_mag", 0.0)) > 25.0 or (not mb.lost_tracks and (cand["is_border_clipped"] or not cand["is_clean"])))
+            (not getattr(mb, "is_focused_lock_active", lambda: False)())
+            and has_waiting
+            and ((idx_pos in defer_to_tentative) or float(getattr(mb, "last_pan_mag", 0.0)) > 25.0 or (not mb.lost_tracks and (cand["is_border_clipped"] or not cand["is_clean"])))
         )
 
         if use_provisional:
@@ -270,10 +272,15 @@ def _rotate_active_and_dormant(
     current_ids: Set[int], frame_events: List[Dict[str, Any]],
 ) -> Set[int]:
     newly_moved: Set[int] = set()
+    focused_lock = getattr(mb, "is_focused_lock_mode", lambda: False)()
     for aid in list(mb.active_tracks.keys()):
         if aid in current_ids:
             continue
         tr = mb.active_tracks.pop(aid)
+        if focused_lock and aid != mb.locked_target_id:
+            for rid in [r for r, c in mb.id_remap_table.items() if c == aid]:
+                del mb.id_remap_table[rid]
+            continue
         tr.lost_frames += 1
         tr.lost_elapsed_sec += step_dt
         tr.exited_by_camera_pan = float(getattr(mb, "last_pan_mag", 0.0)) >= 8.0
@@ -298,6 +305,10 @@ def _rotate_active_and_dormant(
         if dtr.lost_elapsed_sec <= mb.dormant_grace_sec + 1e-6:
             continue
         mb.dormant_tracks.pop(did, None)
+        if focused_lock and did != mb.locked_target_id:
+            for rid in [r for r, c in mb.id_remap_table.items() if c == did]:
+                del mb.id_remap_table[rid]
+            continue
         has_clean = any(p.quality_score >= 0.35 for p in dtr.prototypes)
         is_mature_tent = (dtr.hits >= 15) or (len(dtr.prototypes) >= 2 and dtr.hits >= 10)
         is_glitch = (did < 0 or dtr.was_tentative) and (
@@ -357,7 +368,8 @@ def rotate_and_expire_pools(
                 "detail": f"Giải phóng #{lid} sau {tr.lost_elapsed_sec:.1f}s ({len(tr.prototypes)} góc nhìn, exit_border={tr.exited_border})",
             })
             del mb.lost_tracks[lid]
-            mb.consolidator.archive_expired_track(lid, tr)
+            if (not getattr(mb, "is_focused_lock_mode", lambda: False)()) or lid == mb.locked_target_id:
+                mb.consolidator.archive_expired_track(lid, tr)
             for rid in [r for r, c in mb.id_remap_table.items() if c == lid]:
                 del mb.id_remap_table[rid]
     mb.consolidator.tick_cold_archive(step_dt)
